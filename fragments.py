@@ -1,6 +1,8 @@
 """Bounded message reassembly over local UDP datagrams."""
 import errno
 import ipaddress
+import json
+import os
 import secrets
 import struct
 import zlib
@@ -70,8 +72,397 @@ class Result:
     message: bytes = b''
 
 
+# -- durable two-consumer payload inbox ----------------------------------
+#
+# The inbox keeps the fixed-size ``payload.bin`` that operations place before
+# first open: its length is the total payload quota and the file is never
+# extended.  Every committed message is stored as one or more extents inside
+# that range (so scattered free bytes are usable) and all bookkeeping --
+# receipt numbers, identity, fragment count/CRC, layout and per-consumer ack
+# state -- lives in ``inbox-meta.json`` in the same directory.  Payload bytes
+# are never written to metadata or any other file.
+INBOX_CONSUMERS = ('archive', 'forward')
+INBOX_PAYLOAD_MIN = 1
+INBOX_PAYLOAD_MAX = 65536
+INBOX_CAPACITY_MAX = 64
+INBOX_META_NAME = 'inbox-meta.json'
+INBOX_META_TMP = 'inbox-meta.tmp'
+
+
+class InboxFull(Exception):
+    """Raised internally when no unconfirmed slot or payload byte remains."""
+
+
+@dataclass(frozen=True)
+class InboxMessage:
+    """One record handed to a consumer by :meth:`Inbox.peek`."""
+
+    receipt: str
+    peer: tuple
+    message_id: int
+    payload: bytes
+
+
+@dataclass
+class _InboxRecord:
+    receipt: str
+    seq: int
+    peer: tuple
+    message_id: int
+    count: int
+    crc: int
+    committed_at: int
+    extents: tuple = ()          # ((offset, length), ...) inside payload.bin
+    archive: bool = False
+    forward: bool = False
+
+    @property
+    def both_acked(self):
+        return self.archive and self.forward
+
+    def active(self):
+        return not self.both_acked
+
+
+def _merge_intervals(intervals):
+    ordered = sorted((int(a), int(b)) for a, b in intervals if b > a)
+    merged = []
+    for start, end in ordered:
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _free_intervals(used, size):
+    cursor = 0
+    free = []
+    for start, end in _merge_intervals(used):
+        start = max(0, start)
+        end = min(size, end)
+        if start > cursor:
+            free.append((cursor, start))
+        if end > cursor:
+            cursor = end
+    if cursor < size:
+        free.append((cursor, size))
+    return free
+
+
+class Inbox:
+    """Fixed-size on-disk payload inbox shared by the ``archive`` and
+    ``forward`` consumers.
+
+    ``directory`` must contain a pre-placed regular ``payload.bin`` whose
+    length (1..65536) is the total payload quota.  ``capacity`` (a non-boolean
+    integer in 1..64) bounds the number of records not yet acknowledged by
+    both consumers.  ``open_payload(path)`` may override how
+    ``payload.bin`` is opened; it must return a binary seekable file object.
+    """
+
+    def __init__(self, directory, *, capacity, open_payload=None):
+        if (isinstance(capacity, bool) or not isinstance(capacity, int)
+                or not 1 <= capacity <= INBOX_CAPACITY_MAX):
+            raise ValueError('capacity must be a non-boolean integer in 1..64')
+        if open_payload is not None and not callable(open_payload):
+            raise ValueError('open_payload must be callable or None')
+        directory = os.fspath(directory)
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except OSError as exc:
+            raise ValueError('cannot open inbox directory') from exc
+        self.directory = directory
+        self.capacity = capacity
+        self.payload_path = os.path.join(directory, 'payload.bin')
+        try:
+            payload_stat = os.stat(self.payload_path)
+        except OSError as exc:
+            raise ValueError('payload.bin is required in the inbox directory') from exc
+        if not os.path.isfile(self.payload_path):
+            raise ValueError('payload.bin must be a regular file')
+        self.payload_size = payload_stat.st_size
+        if not INBOX_PAYLOAD_MIN <= self.payload_size <= INBOX_PAYLOAD_MAX:
+            raise ValueError('payload.bin length must be 1..65536 bytes')
+        opener = open_payload if open_payload is not None else (
+            lambda path: open(path, 'r+b'))
+        try:
+            self._payload = opener(self.payload_path)
+        except OSError as exc:
+            raise ValueError('cannot open payload.bin') from exc
+        self._closed = False
+        self._records = []
+        self._next_seq = 1
+        self._free = [(0, self.payload_size)]
+        self._load_meta()
+
+    # -- persistence -------------------------------------------------------
+    def _meta_path(self):
+        return os.path.join(self.directory, INBOX_META_NAME)
+
+    def _load_meta(self):
+        path = self._meta_path()
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path, 'r', encoding='utf-8') as handle:
+                meta = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise ValueError('unreadable inbox metadata') from exc
+        if not isinstance(meta, dict) or meta.get('version') != 1:
+            raise ValueError('unsupported inbox metadata format')
+        if meta.get('payload_size') != self.payload_size:
+            raise ValueError('inbox metadata does not match payload.bin size')
+        records = meta.get('records', [])
+        if not isinstance(records, list):
+            raise ValueError('invalid inbox metadata records')
+        used = []
+        max_seq = 0
+        for item in records:
+            try:
+                extents = tuple((int(off), int(length))
+                                for off, length in item.get('extents', ()))
+                rec = _InboxRecord(
+                    receipt=str(item['receipt']),
+                    seq=int(item['seq']),
+                    peer=tuple(item['peer']),
+                    message_id=int(item['message_id']),
+                    count=int(item['count']),
+                    crc=int(item['crc']),
+                    committed_at=int(item['committed_at']),
+                    extents=extents,
+                    archive=bool(item.get('archive', False)),
+                    forward=bool(item.get('forward', False)),
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError('invalid inbox metadata record') from exc
+            for off, length in rec.extents:
+                if off < 0 or length < 0 or off + length > self.payload_size:
+                    raise ValueError('inbox payload layout exceeds payload.bin')
+                if length:
+                    used.append((off, off + length))
+            self._records.append(rec)
+            max_seq = max(max_seq, rec.seq)
+        try:
+            self._next_seq = max(int(meta.get('next_seq', 1)), max_seq + 1)
+        except (TypeError, ValueError):
+            self._next_seq = max_seq + 1
+        self._free = _free_intervals(used, self.payload_size)
+
+    def _record_json(self, rec):
+        return {
+            'receipt': rec.receipt,
+            'seq': rec.seq,
+            'peer': list(rec.peer),
+            'message_id': rec.message_id,
+            'count': rec.count,
+            'crc': rec.crc,
+            'committed_at': rec.committed_at,
+            'extents': [[off, length] for off, length in rec.extents],
+            'archive': rec.archive,
+            'forward': rec.forward,
+        }
+
+    def _persist_meta(self):
+        meta = {
+            'version': 1,
+            'payload_size': self.payload_size,
+            'next_seq': self._next_seq,
+            'records': [self._record_json(rec) for rec in self._records],
+        }
+        tmp_path = os.path.join(self.directory, INBOX_META_TMP)
+        final_path = self._meta_path()
+        with open(tmp_path, 'w', encoding='utf-8') as handle:
+            json.dump(meta, handle)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, final_path)
+
+    # -- space management --------------------------------------------------
+    def _allocate(self, length):
+        """Allocate ``length`` bytes across free intervals.
+
+        Returns an extent tuple of ``(offset, length)`` pairs (possibly several
+        disjoint extents) or ``None`` when the total free space is
+        insufficient.  The free list is updated only on success.
+        """
+        if length == 0:
+            return ()
+        if sum(end - start for start, end in self._free) < length:
+            return None
+        extents = []
+        remaining = length
+        free = []
+        for start, end in self._free:
+            if remaining <= 0:
+                free.append((start, end))
+                continue
+            span = end - start
+            if span <= remaining:
+                extents.append((start, span))
+                remaining -= span
+            else:
+                extents.append((start, remaining))
+                free.append((start + remaining, end))
+                remaining = 0
+        if remaining != 0:
+            return None
+        self._free = free
+        return tuple(extents)
+
+    def _give_back(self, extents):
+        self._free = _merge_intervals(
+            self._free + [(off, off + length) for off, length in extents if length])
+
+    def _read_payload(self, rec):
+        if not rec.extents:
+            return b''
+        chunks = []
+        for off, length in rec.extents:
+            self._payload.seek(off)
+            chunk = self._payload.read(length)
+            if chunk is None:
+                chunk = b''
+            chunk = bytes(chunk)
+            if len(chunk) != length:
+                raise OSError('short read from payload.bin')
+            chunks.append(chunk)
+        return b''.join(chunks)
+
+    def _message(self, rec):
+        return InboxMessage(rec.receipt, tuple(rec.peer), rec.message_id,
+                            self._read_payload(rec))
+
+    @staticmethod
+    def _check_consumer(consumer):
+        if consumer not in INBOX_CONSUMERS:
+            raise ValueError('unknown inbox consumer: %r' % (consumer,))
+
+    # -- Receiver-facing commit / dedup support ----------------------------
+    def commit(self, peer, message_id, count, crc, payload, committed_at):
+        """Persist one fully validated message.
+
+        Raises :class:`InboxFull` when a slot or payload byte is missing and
+        lets OSError from the payload object's ``write`` propagate after
+        rolling the tentative allocation back.
+        """
+        if self._closed:
+            raise ValueError('inbox is closed')
+        if isinstance(payload, (bytearray, memoryview)):
+            payload = bytes(payload)
+        if not isinstance(payload, bytes):
+            raise ValueError('payload must be bytes')
+        peer = tuple(peer)
+        if sum(1 for rec in self._records if rec.active()) >= self.capacity:
+            raise InboxFull('inbox slot limit reached')
+        extents = self._allocate(len(payload))
+        if extents is None:
+            raise InboxFull('inbox payload byte limit reached')
+        seq = self._next_seq
+        receipt = 'FRG1-INBOX-%012d' % seq
+        rec = _InboxRecord(receipt, seq, peer, int(message_id), int(count),
+                           int(crc), int(committed_at), extents)
+        try:
+            pos = 0
+            for off, length in extents:
+                chunk = payload[pos:pos + length]
+                pos += length
+                self._payload.seek(off)
+                written = self._payload.write(chunk)
+                if (isinstance(written, int) and not isinstance(written, bool)
+                        and written != len(chunk)):
+                    raise OSError('short write to payload.bin')
+            flush = getattr(self._payload, 'flush', None)
+            if callable(flush):
+                flush()
+        except OSError:
+            # The new record is not committed: drop its allocation.  Partial
+            # bytes may remain inside those now-free ranges and are overwritten
+            # by a later attempt; metadata never mentions this record.
+            self._give_back(extents)
+            raise
+        self._records.append(rec)
+        self._next_seq = seq + 1
+        try:
+            self._persist_meta()
+        except OSError:
+            self._records.pop()
+            self._next_seq = seq
+            self._give_back(extents)
+            raise
+        return InboxMessage(rec.receipt, tuple(rec.peer), rec.message_id, payload)
+
+    def lookup(self, peer, message_id):
+        """Return the retained record for a full ``(peer, message_id)`` key."""
+        peer = tuple(peer)
+        for rec in self._records:
+            if rec.peer == peer and rec.message_id == message_id:
+                return rec
+        return None
+
+    def dedup_entries(self):
+        """All retained records as ``(peer, message_id, count, crc, at)``."""
+        return tuple((tuple(rec.peer), rec.message_id, rec.count, rec.crc,
+                      rec.committed_at) for rec in self._records)
+
+    def sweep(self, now, ttl):
+        """Drop tombstones that are both acknowledged and past the TTL."""
+        dead = [rec for rec in self._records
+                if rec.both_acked and rec.committed_at + ttl <= now]
+        if not dead:
+            return
+        dead_ids = {id(rec) for rec in dead}
+        self._records = [rec for rec in self._records if id(rec) not in dead_ids]
+        self._persist_meta()
+
+    # -- consumer API ------------------------------------------------------
+    def peek(self, consumer):
+        """Return this consumer's unacknowledged records in commit order."""
+        self._check_consumer(consumer)
+        return tuple(self._message(rec) for rec in self._records
+                      if not getattr(rec, consumer))
+
+    def ack(self, consumer, receipt):
+        """Acknowledge one pending receipt for ``consumer``.
+
+        Returns ``True`` when this call records a new acknowledgement,
+        ``False`` for an unknown receipt or one already acknowledged by that
+        consumer.  The payload bytes and slot are returned only once both
+        consumers have acknowledged.
+        """
+        self._check_consumer(consumer)
+        if not isinstance(receipt, str) or not receipt:
+            return False
+        for rec in self._records:
+            if rec.receipt != receipt:
+                continue
+            if getattr(rec, consumer):
+                return False
+            setattr(rec, consumer, True)
+            if rec.both_acked and rec.extents:
+                self._give_back(rec.extents)
+                rec.extents = ()
+            self._persist_meta()
+            return True
+        return False
+
+    def close(self):
+        """Close the inbox and its payload file object."""
+        if self._closed:
+            return
+        self._closed = True
+        close = getattr(self._payload, 'close', None)
+        if callable(close):
+            close()
+
+
 class Receiver:
-    def __init__(self, listener, *, budget, capacity, ttl, clock, urgent_peers=()):
+    def __init__(self, listener, *, budget, capacity, ttl, clock, urgent_peers=(),
+                 inbox=None):
         if min(budget, capacity, ttl) <= 0:
             raise ValueError('positive receiver limits required')
         peers = tuple(tuple(peer) for peer in urgent_peers)
@@ -83,9 +474,21 @@ class Receiver:
         self.ttl = ttl
         self.clock = clock
         self.urgent_peers = peers
+        self.inbox = inbox
         self._pending = {}
         self._delivered = {}
         self.reserved = 0
+        if inbox is not None:
+            # Restore the TTL dedup window from durable inbox records on the
+            # same integer clock.  Unfinished fragments are never restored.
+            self._restore_inbox(self.clock())
+
+    def _restore_inbox(self, now):
+        self.inbox.sweep(now, self.ttl)
+        for peer, identity, count, crc, committed_at in self.inbox.dedup_entries():
+            expires = committed_at + self.ttl
+            if expires > now:
+                self._delivered[(tuple(peer), identity)] = Delivery(count, crc, expires)
 
     def _drop(self, key):
         self.reserved -= self._pending.pop(key).size
@@ -97,6 +500,8 @@ class Receiver:
         for key, end in tuple(self._delivered.items()):
             if end.expires <= now:
                 del self._delivered[key]
+        if self.inbox is not None:
+            self.inbox.sweep(now, self.ttl)
 
     def _plan_eviction(self, need_bytes, need_slots, keep):
         candidates = [key for key in self._pending
@@ -138,6 +543,26 @@ class Receiver:
                 return Result('conflict')
             if part in entry.parts:
                 return Result('duplicate fragment')
+        if self.inbox is None:
+            return self._collect_legacy(now, key, peer, count, crc, part, chunk, entry)
+        return self._collect_with_inbox(now, key, peer, identity, count, crc,
+                                         part, chunk, entry)
+
+    def _quota_plan(self, key, entry, chunk):
+        need_slots = 1 if entry is None and len(self._pending) + len(self._delivered) >= self.capacity else 0
+        need_bytes = max(0, self.reserved + len(chunk) - self.budget)
+        urgent = key[0] in self.urgent_peers
+        if need_slots or need_bytes:
+            if not urgent:
+                return [], ('no message slots' if need_slots else 'no byte capacity')
+            victims, failure = self._plan_eviction(need_bytes, need_slots, keep=(key,))
+            if victims is None:
+                return [], ('no message slots' if failure in ('slots', 'both')
+                            else 'no byte capacity')
+            return victims, None
+        return [], None
+
+    def _collect_legacy(self, now, key, peer, count, crc, part, chunk, entry):
         need_slots = 1 if entry is None and len(self._pending) + len(self._delivered) >= self.capacity else 0
         need_bytes = max(0, self.reserved + len(chunk) - self.budget)
         urgent = peer in self.urgent_peers
@@ -174,6 +599,65 @@ class Receiver:
         self._delivered[key] = Delivery(count, crc, now + self.ttl)
         return Result('delivered', payload)
 
+    def _collect_with_inbox(self, now, key, peer, identity, count, crc, part, chunk, entry):
+        # A committed inbox record suppresses resubmission for the full
+        # (peer, message_id) identity even after the receiver TTL has lapsed,
+        # as long as the record is still retained (e.g. one consumer pending).
+        if self.inbox.lookup(peer, identity) is not None:
+            return Result('already delivered')
+
+        victims, shortage = self._quota_plan(key, entry, chunk)
+        if shortage is not None:
+            return Result(shortage)
+
+        complete = (len(entry.parts) + 1 if entry is not None else 1) == count
+        if complete:
+            payload = b''.join(
+                chunk if i == part else (entry.parts[i] if entry is not None else b'')
+                for i in range(count))
+            if zlib.crc32(payload) != crc:
+                # Checksum failure keeps the original failure semantics: the
+                # completing assembly is discarded and a corrupt urgent
+                # fragment never reclaims other assemblies.
+                if key[0] in self.urgent_peers:
+                    if entry is not None:
+                        self._drop(key)
+                    return Result('checksum mismatch')
+                self._evict(victims)
+                if entry is not None:
+                    self._drop(key)
+                return Result('checksum mismatch')
+
+            # Commit to the inbox before any receiver assembly completion or
+            # priority reclamation.  A full inbox or a payload I/O error must
+            # leave the existing prefix, its TTL and every other assembly
+            # untouched so the last fragment can be retried.
+            try:
+                self.inbox.commit(peer, identity, count, crc, payload, now)
+            except InboxFull:
+                return Result('inbox full')
+            except OSError:
+                return Result('inbox io error')
+
+            self._evict(victims)
+            if entry is None:
+                entry = self._pending[key] = Assembly(count, crc, now + self.ttl)
+            entry.parts[part] = chunk
+            entry.size += len(chunk)
+            self.reserved += len(chunk)
+            self._drop(key)
+            self._delivered[key] = Delivery(count, crc, now + self.ttl)
+            return Result('delivered', payload)
+
+        # A non-final fragment is retained exactly as in the inbox-less path.
+        self._evict(victims)
+        if entry is None:
+            entry = self._pending[key] = Assembly(count, crc, now + self.ttl)
+        entry.parts[part] = chunk
+        entry.size += len(chunk)
+        self.reserved += len(chunk)
+        return Result('pending')
+
     def feedback(self, peer, request):
         if not isinstance(request, (bytes, bytearray)):
             return None
@@ -200,6 +684,21 @@ class Receiver:
             flags = 0
             held = tuple(pending.parts)
             expires = pending.expires
+        elif self.inbox is not None:
+            record = self.inbox.lookup(sender, identity)
+            if record is not None:
+                if record.count != count or record.crc != crc:
+                    return None
+                # Committed to the inbox: the sender may stop patching even if
+                # the receiver's TTL dedup window has elapsed (remaining TTL 0
+                # in that case); the record still blocks duplicate submission.
+                flags = DELIVERED_FLAG
+                held = ()
+                expires = record.committed_at + self.ttl
+            else:
+                flags = 0
+                held = ()
+                expires = 0
         else:
             flags = 0
             held = ()

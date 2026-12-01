@@ -44,6 +44,172 @@ If a query or a repair datagram is lost, call `poll` again and send a fresh requ
 
 When `remember` raises `ValueError` because either cache limit is reached, send nothing new for that ID and `discard` a delivered or abandoned message first; failed `remember` calls leave the cache unchanged. `discard(message_id)` may be called freely, including for unknown IDs.
 
+## Durable two-consumer inbox
+
+Pass `inbox=Inbox(directory, *, capacity)` to `Receiver` to hand every CRC-valid completed message to a local on-disk inbox shared by two fixed consumers, `archive` and `forward`. Without `inbox` the receiver behaves exactly as before.
+
+Operations prepare `directory/payload.bin` before the first open: a regular file of exactly 1–65536 bytes whose length is the total payload quota. Its initial bytes have no meaning; inbox records are written into ranges of that file (a record may use several disjoint extents, so scattered free bytes are usable) and the file is never extended and never receives anything except record payload bytes. Receipt numbers, `(peer, message_id)` identity, fragment count, CRC, layout, per-consumer acknowledgements and TTL commit time live in `inbox-meta.json` in the same directory. `capacity` is a non-boolean integer from 1 to 64 and bounds records not yet acknowledged by **both** consumers; a zero-byte message still occupies one slot.
+
+```python
+inbox = Inbox('/var/lib/frg1/inbox', capacity=8)
+receiver = Receiver(sink, budget=4096, capacity=8, ttl=3600,
+                    clock=clock, inbox=inbox)
+```
+
+`peek(consumer)` returns a tuple of `InboxMessage` records (`receipt`, `peer`, `message_id`, `payload`) in submission order for the records that consumer has not acknowledged; `peek` never acknowledges. `ack(consumer, receipt)` records one consumer's acknowledgement and returns `True` for a new acknowledgement, or `False` for an unknown receipt or one already acknowledged by that consumer. A receipt is a non-empty opaque string that keeps its value after close/reopen; receipts are unique per record, so a stale receipt can never confirm a newer record that reused an ID. A record's payload bytes and inbox slot are returned only after both consumers acknowledge it. Unknown consumer names raise `ValueError`; a missing `payload.bin` or invalid `capacity`/file length raises `ValueError`. `close()` closes the inbox; stop using the associated `Receiver` first, and open at most one `Inbox` per directory at a time from one sequential process.
+
+The receiver keeps its original memory byte budget and slot rules as a **separate** quota checked first: a receiver quota shortage still returns the original `'no byte capacity'`/`'no message slots'` error and performs its usual urgent reclamation planning. Only after the last fragment's CRC passes does the receiver try the inbox. If the inbox has no free slot or no enough total bytes (free space may be split into holes), `collect()` returns `Result('inbox full')`; if the payload write raises `OSError` (for example the optional `open_payload(path)` file object fails after a partial write), it returns `Result('inbox io error')`. In both cases the last fragment is not consumed, the message TTL is not refreshed, no other assembly is reclaimed and no committed inbox record changes; the existing prefix stays available to `feedback`, and resending the missing last fragment before TTL retries the commit in the same process. The receiver completes its assembly and realizes urgent-peer reclamation only after the inbox commit succeeds.
+
+TTL starts at the successful inbox commit. Dedup records inside the original TTL window are restored into the receiver after a normal close/reopen with the same receiver `capacity` and `ttl` on the same integer clock, so repeats return `'already delivered'` and they still occupy receiver slots; unfinished fragments are not restored. A record that is not double-acknowledged still suppresses duplicate submission by its full `(peer, message_id)` after TTL expiry (it then uses only inbox quota), and `feedback` still answers delivered with remaining TTL `0`. Once the record is both acknowledged and past TTL it is pruned, so the same `(peer, message_id)` can carry new content; an old receipt then acknowledges nothing.
+
+`open_payload` is an optional callable receiving the `payload.bin` path and returning a binary seekable file object (default `open(path, 'r+b')`). All payload reads and writes go through that object, and writes use its `write`, so a test or a wrapping layer can observe the bytes and raise `OSError` after writing part of them. A failed new commit is immediately invisible and stays invisible after close/reopen; other records' contents and acknowledgement state survive. Only normal close/reopen and recovery from a single partial-write error are required; multiple processes, power loss and persistent disk corruption are out of scope.
+
+The complete runnable example below (also in `inbox_example.py`) uses only loopback UDP and a temporary directory; it shows both consumers acknowledging, an injected one-shot partial write, and the `RepairSender` last-fragment patch that succeeds:
+
+```python
+import errno
+import os
+import socket
+import tempfile
+
+from fragments import CONTROL_REPLY, Inbox, Receiver, RepairSender, Result, packets
+
+
+class OneShotFaultPayload:
+    """Seekable payload file wrapper that fails one write after a partial write."""
+
+    def __init__(self, path, state):
+        self._raw = open(path, 'r+b')
+        self._state = state
+
+    def write(self, data):
+        if self._state['armed'] and data:
+            cut = max(1, len(data) // 2)
+            self._raw.write(data[:cut])          # some bytes do land first
+            self._state['armed'] = False
+            raise OSError(errno.EIO, 'simulated payload write failure')
+        return self._raw.write(data)
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        return self._raw.seek(offset, whence)
+
+    def read(self, size=-1):
+        return self._raw.read(size)
+
+    def flush(self):
+        return self._raw.flush()
+
+    def close(self):
+        return self._raw.close()
+
+
+def held_indices(reply):
+    _, _, _, identity, count, crc, expires, bits = CONTROL_REPLY.unpack(reply)
+    return identity, count, crc, expires, tuple(
+        i for i in range(count) if bits[i >> 3] & (1 << (i & 7)))
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix='frg1-inbox-example-') as directory:
+        # Prepare the fixed-size quota file before first open; its length is
+        # the total payload quota and the inbox never extends this file.
+        payload_path = os.path.join(directory, 'payload.bin')
+        with open(payload_path, 'wb') as handle:
+            handle.write(b'\x00' * 32)
+
+        sink = socket.socket(type=socket.SOCK_DGRAM)
+        source = socket.socket(type=socket.SOCK_DGRAM)
+        sink.bind(('127.0.0.1', 0))
+        sink.settimeout(1)
+        target = sink.getsockname()
+
+        fault = {'armed': False}
+        inbox = Inbox(directory, capacity=4,
+                      open_payload=lambda path: OneShotFaultPayload(path, fault))
+        receiver = Receiver(sink, budget=4096, capacity=8, ttl=1000,
+                            clock=lambda: 0, inbox=inbox)
+
+        def send_collect(frame):
+            source.sendto(frame, target)
+            return receiver.collect()
+
+        for message_id, body in ((1, b'ID-1'), (2, b'ID-2'), (3, b'ID-3')):
+            frames = packets(message_id, body, mtu=20)
+            result = send_collect(frames[0])
+            print('submit ID%d -> %s %r' % (message_id, result.status, result.message))
+            assert result == Result('delivered', body)
+
+        archive_view = inbox.peek('archive')
+        forward_view = inbox.peek('forward')
+        print('archive sees:', [(r.message_id, r.payload) for r in archive_view])
+        print('forward sees:', [(r.message_id, r.payload) for r in forward_view])
+
+        # Archive acks all three; forward keeps its own unacknowledged view.
+        for record in archive_view:
+            print('archive ack ID%d ->' % record.message_id,
+                  inbox.ack('archive', record.receipt))
+        print('archive now sees:', [r.message_id for r in inbox.peek('archive')])
+        print('forward still sees:', [r.message_id for r in inbox.peek('forward')])
+
+        # ID4 is 8 bytes -> two fragments at mtu=20.  Arm the one-shot fault
+        # so the final inbox write fails after writing part of the payload.
+        body4 = b'ID4-DATA'
+        sender = RepairSender(target, budget=4096, capacity=2)
+        frames4 = sender.remember(4, body4, mtu=20)
+        assert send_collect(frames4[0]) == Result('pending')
+
+        def ask_repair():
+            request = sender.poll(4, max_bytes=1200)
+            source.sendto(request, target)
+            data, peer = sink.recvfrom(1201)
+            reply = receiver.feedback(peer, data)
+            missing = sender.repair(target, reply)
+            identity, count, _, expires, held = held_indices(reply)
+            print('feedback ID%d count=%d ttl=%d held=%s -> resend %d frame(s)'
+                  % (identity, count, expires, held, len(missing)))
+            return missing
+
+        missing = ask_repair()
+        fault['armed'] = True
+        result = send_collect(missing[0])
+        print('ID4 last fragment ->', result.status)
+        assert result == Result('inbox io error')
+
+        # Prefix survived: poll again and resend ONLY the last fragment.
+        missing_again = ask_repair()
+        result = send_collect(missing_again[0])
+        print('ID4 last-fragment retry ->', result.status, result.message)
+        assert result == Result('delivered', body4)
+
+        print('archive final view:',
+              [(r.message_id, r.payload) for r in inbox.peek('archive')])
+        print('forward final view:',
+              [(r.message_id, r.payload) for r in inbox.peek('forward')])
+
+        # The delivered feedback reply makes RepairSender drop its cache.
+        request = sender.poll(4, max_bytes=1200)
+        source.sendto(request, target)
+        data, peer = sink.recvfrom(1201)
+        reply = receiver.feedback(peer, data)
+        print('post-delivery repair payloads:', sender.repair(target, reply))
+        try:
+            sender.poll(4, max_bytes=1)
+        except KeyError:
+            print('RepairSender cache for ID4 released')
+
+        inbox.close()
+        sink.close()
+        source.close()
+        print('payload.bin size after all writes:',
+              os.path.getsize(payload_path), '(never extended)')
+
+
+if __name__ == '__main__':
+    main()
+```
+
+For the 12-byte acceptance layout (three 4-byte messages filling the file with `capacity=3`), archive acknowledging IDs 1–3 leaves all three records un-double-confirmed because `forward` has not acked them: the inbox is full on both slots and bytes, so the two-fragment ID 4 gets its first fragment retained and its last fragment answered with `Result('inbox full')`, while `feedback` still reports only the last fragment missing. Acks from `archive` alone never remove records from `forward`'s `peek`. Copying the closed directory and letting `forward` acknowledge two of the three old records frees exactly that record's slot and 4 bytes; the new 8-byte message is then stored (as two extents when the freed holes are non-adjacent) and both consumers read the expected bytes. `test_inbox.py` drives this whole scenario, including the injected partial-write recovery and the controllable-clock restart/ID-reuse checks.
+
 ## Tick-paced sending
 
 `PacedSender(routes, *, start_tick, horizon, budget)` schedules whole messages over the absolute ticks `[start_tick, start_tick + horizon)`. `routes` maps each of 2 to 4 names (1 to 12 ASCII letters, digits or underscores) to `(endpoint, open_ticks)`: distinct complete IPv4 `(address, port)` pairs and the absolute ticks at which that route may send. At most one datagram is handed off per tick, and `horizon` is 1 to 96 ticks.
@@ -187,6 +353,25 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
+.venv/bin/python -B inbox_example.py
+```
+
+The inbox example prints, among other lines:
+
+```text
+archive ack ID1 -> True
+archive ack ID2 -> True
+archive ack ID3 -> True
+archive now sees: []
+forward still sees: [1, 2, 3]
+feedback ID4 count=2 ttl=1000 held=(0,) -> resend 1 frame(s)
+ID4 last fragment -> inbox io error
+feedback ID4 count=2 ttl=1000 held=(0,) -> resend 1 frame(s)
+ID4 last-fragment retry -> delivered b'ID4-DATA'
+archive final view: [(4, b'ID4-DATA')]
+forward final view: [(1, b'ID-1'), (2, b'ID-2'), (3, b'ID-3'), (4, b'ID4-DATA')]
+RepairSender cache for ID4 released
+payload.bin size after all writes: 32 (never extended)
 ```
 
 ```text
