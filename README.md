@@ -87,7 +87,100 @@ for tick in range(10, 15):
 
 The sample prints `A,A,B,B,C` in a clean round. With the simulated block at tick 11 it prints `blocked=('A',)` on that tick, sends `B` instead, then finishes `C,B,A`; `failed` stays empty because every admitted message still meets its deadline. If both `A` and `B` block at tick 11, no datagram goes out that tick and `C` is reported in `failed` and released, so `A` and `B` still finish on time. `demo.py` runs this round and feeds the loopback datagrams back through the original `Receiver`.
 
-The deadline only measures whether a complete datagram was handed to the local socket in time; UDP can still drop it afterwards. Python 3.9+ and the standard library.
+The deadline only measures whether a complete datagram was handed to the local socket in time; UDP can still drop it afterwards.
+
+## Path-size calibration and whole-message resend
+
+A sender may serve several UDP destinations from one socket, and each path can have a different real datagram limit. `MtuSender(endpoints)` takes 2 to 4 distinct complete IPv4 `(address, port)` pairs and keeps a calibrated size plus at most one interrupted message per endpoint. Data messages still use `packets` and the original `Receiver`; calibration probes are a separate datagram format answered by the application.
+
+`mtu_probe_reply(frame)` checks a probe and returns a reply of at most 32 bytes, or `None` for an invalid or incomplete probe. A probe carries the protocol header, a credential unique to this call/size, and deterministic padding, so its complete UDP payload is exactly one of the tiers `64, 96, 128, 192, 256, 384, 768, 1200`.
+
+`calibrate(endpoint, exchange)` returns the largest tier with positive evidence this round and enables it, or `None` when no tier is proven. `exchange(endpoint, probe)` must send that probe on the same source socket and return up to four `(peer, reply_bytes)` pairs received for it; an empty sequence means no reply arrived. Only a reply whose source equals this endpoint and whose credential, tier, checksum and length match this probe counts. A stale reply, a reply from another endpoint and a corrupt reply do not. If the local socket raises `OSError(errno.EMSGSIZE)`, that size and every larger tier are unavailable. Without a valid reply a single retry distinguishes a lost reply from an unreachable size; a second miss is treated as unreachable. The search therefore calls `exchange` at most 7 times and sends at most 4608 probe-payload bytes, including `EMSGSIZE` attempts. Passable tiers are assumed to form a prefix from the smallest tier for one calibration run. If the premise is violated the sender still never enables a tier without its own positive reply this round, and the call count and byte budget hold. Each call re-derives the result from this round's evidence and updates only the given endpoint; a failed or interrupted calibration leaves that endpoint uncalibrated. Non-`EMSGSIZE` send errors propagate.
+
+`send(endpoint, message_id, retry_id, payload, sendto)` takes a `bytes` payload of at most `MAX_PARTS * (MAX_PACKET - HEADER.size)` bytes and two distinct reserved 32-bit IDs. Unknown endpoints and invalid arguments raise `ValueError`. While an endpoint has an interrupted message, another `send` to it raises `RuntimeError`; other endpoints keep working. `sendto(frame, endpoint)` is the UDP send function and only a return equal to the complete frame length counts as a hand-off. `send` and `retry(endpoint, sendto)` return an object with `status`, `message_id` and `sent`, where `sent` is the number of fragments actually handed off this time.
+
+- Without a usable tier, `send` returns `'needs calibration'` with `message_id=None` and sends nothing; the message is not accepted. `retry` keeps its interrupted message and sends nothing.
+- With a tier, the whole layout is checked first; if it would need more than `MAX_PARTS` fragments the result is `'too large'` with `message_id=None` and nothing is sent, and `retry` drops its message.
+- Every fragment handed off yields `'sent'` with the ID used and the fragment count.
+- `EMSGSIZE` on a fragment invalidates the endpoint tier immediately, keeps the unfinished message and returns `'recalibrate'` with the ID used and the fragments that succeeded. Since the failed frame never left, `sent` never exceeds the fragments before it. A `retry` after re-calibrating resends the whole message from index 0 under the new layout. It uses `message_id` when no fragment had gone out and `retry_id` once at least one had, so a receiver never sees two different layouts or fragment counts under one on-wire ID. A fully sent message cannot be resent under a new ID.
+- `retry` performs at most one real round. Another `EMSGSIZE` returns `'retry exhausted'` with the ID used and this round's count, ends the message and invalidates the tier.
+
+`discard(endpoint)` releases an interrupted message and is safe on an idle endpoint. A short write raises `RuntimeError`; other exceptions propagate. Both end the message, so a later `retry` raises `RuntimeError`. Calling `retry` with nothing pending raises `RuntimeError`. All calls are single-threaded and sequential, and a successful hand-off only means the datagram entered the local socket.
+
+### Calibration and resend example
+
+This loopback example runs both destination sockets from one source. Each destination answers valid probes with `mtu_probe_reply` (and simply never answers oversized probes, to simulate a narrower path); the source collects replies from a short non-blocking read window.
+
+```python
+import errno, socket
+from fragments import HEADER, MAX_PARTS, MAX_PACKET, MtuSender, Receiver, mtu_probe_reply
+
+def sock():
+    s = socket.socket(type=socket.SOCK_DGRAM)
+    s.bind(('127.0.0.1', 0))
+    s.settimeout(0.02)
+    return s
+
+source, sink_a, sink_b = sock(), sock(), sock()
+a, b = sink_a.getsockname(), sink_b.getsockname()
+caps = {a: 768, b: 96}                     # simulated path limits
+local = {a: None, b: 96}                   # local socket limits
+receivers = {a: Receiver(sink_a, budget=4000, capacity=8, ttl=1000, clock=lambda: 0),
+             b: Receiver(sink_b, budget=600, capacity=4, ttl=1000, clock=lambda: 0)}
+sinks = {a: sink_a, b: sink_b}
+sender = MtuSender([a, b])
+
+class Replay:                              # feed a received datagram to Receiver
+    def __init__(self, data, peer): self.data, self.peer = data, peer
+    def recvfrom(self, size): return self.data, self.peer
+
+def pump(endpoint):                        # application peer: probes and old Receiver
+    sink = sinks[endpoint]
+    while True:
+        try:
+            data, peer = sink.recvfrom(MAX_PACKET + 1)
+        except socket.timeout:
+            return
+        if data[:4] == b'FMP1':
+            if len(data) <= caps[endpoint]:
+                sink.sendto(mtu_probe_reply(data), source.getsockname())
+            continue                       # oversized probes reach the socket unanswered
+        receivers[endpoint].listener = Replay(data, peer)
+        result = receivers[endpoint].collect()
+        if result.message:
+            print(endpoint, 'delivered', len(result.message), 'bytes')
+
+def exchange(endpoint, probe):
+    if local[endpoint] is not None and len(probe) > local[endpoint]:
+        raise OSError(errno.EMSGSIZE, 'message too long')
+    source.sendto(probe, endpoint)
+    pump(endpoint)
+    replies = []
+    while len(replies) < 4:
+        try:
+            data, peer = source.recvfrom(MAX_PACKET + 1)
+        except socket.timeout:
+            break
+        replies.append((peer, data))       # exchange yields (peer, reply_bytes)
+    return tuple(replies)
+
+print('A tier', sender.calibrate(a, exchange))   # 768
+print('B tier', sender.calibrate(b, exchange))   # 96; larger probes raise EMSGSIZE
+
+def sendto(frame, endpoint):
+    if local[endpoint] is not None and len(frame) > local[endpoint]:
+        raise OSError(errno.EMSGSIZE, 'message too long')
+    source.sendto(frame, endpoint)
+    pump(endpoint)
+    return len(frame)
+
+result = sender.send(a, 11, 12, bytes(range(256)) * 7, sendto)
+print(result.status, result.message_id, result.sent)   # sent 11 3
+```
+
+When the path narrows mid-message, `send` (or `retry`) returns `'recalibrate'`. Lower the simulated path or local cap, call `calibrate` again for that endpoint, then call `retry`: the whole message is resent from fragment 0 under the reserved ID. If the retry also hits `EMSGSIZE` it returns `'retry exhausted'` and the message is abandoned. `discard(endpoint)` drops an interrupted message without sending.
+
+The caller must reserve both IDs in that endpoint's receive window. After one or more fragments have actually left the socket, the remainder continues under `retry_id`, so the old prefix and the new layout never share an on-wire ID. A successful hand-off only proves the datagrams entered the local socket; UDP may still drop them. Python 3.9+ and the standard library.
 
 ```sh
 python3 -m venv .venv

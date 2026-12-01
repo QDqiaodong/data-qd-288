@@ -1,4 +1,5 @@
 """Bounded message reassembly over local UDP datagrams."""
+import errno
 import ipaddress
 import secrets
 import struct
@@ -644,3 +645,322 @@ class PacedSender:
         if any(counts):
             return None
         return tuple(assignments)
+
+
+# -- path size calibration and whole-message resend -----------------------
+#
+# Calibration probes travel on the same data socket but are not FRG1 data
+# frames.  A probe carries the 28-byte fixed part below plus deterministic
+# padding, so its complete UDP payload is exactly one of the eight tiers.
+# The peer answers a well-formed probe with a 32-byte reply that echoes the
+# probe credential and total length.  Anything else is not positive evidence.
+PROBE_TIERS = (64, 96, 128, 192, 256, 384, 768, 1200)
+PROBE_MAGIC = b'FMP1'
+PROBE_REPLY_MAGIC = b'FMR1'
+PROBE_CREDENTIAL = 16
+PROBE_HEADER = struct.Struct('!4s16sI')      # magic, credential, total length
+PROBE_FIXED = PROBE_HEADER.size + 4          # 4-byte CRC over the body
+PROBE_REPLY = struct.Struct('!4s16sH6xI')    # magic, credential, tier, CRC
+PROBE_BUDGET = 4608                          # complete probe payload bytes
+PROBE_CALLS = 7                               # exchange() calls per calibration
+
+if PROBE_FIXED > PROBE_TIERS[0] or PROBE_REPLY.size > 32:
+    raise AssertionError('probe layout does not fit its limits')
+
+
+def _probe_padding(credential, length):
+    count = (length + PROBE_CREDENTIAL - 1) // PROBE_CREDENTIAL + 1
+    return (credential * count)[:length]
+
+
+def _probe_frame(credential, tier):
+    pad = _probe_padding(credential, tier - PROBE_FIXED)
+    body = PROBE_HEADER.pack(PROBE_MAGIC, credential, tier) + pad
+    return body + struct.pack('!I', zlib.crc32(body))
+
+
+def mtu_probe_reply(frame):
+    """Answer a calibration probe, or return ``None`` for anything invalid."""
+    if not isinstance(frame, (bytes, bytearray, memoryview)):
+        return None
+    frame = bytes(frame)
+    if len(frame) not in PROBE_TIERS or len(frame) < PROBE_FIXED:
+        return None
+    try:
+        magic, credential, length = PROBE_HEADER.unpack_from(frame)
+    except struct.error:
+        return None
+    if magic != PROBE_MAGIC or length != len(frame):
+        return None
+    body = frame[:-4]
+    if zlib.crc32(body) != struct.unpack('!I', frame[-4:])[0]:
+        return None
+    return PROBE_REPLY.pack(PROBE_REPLY_MAGIC, credential,
+                            len(frame), zlib.crc32(credential))
+
+
+def _probe_reply_ok(reply, credential, tier):
+    if not isinstance(reply, (bytes, bytearray, memoryview)):
+        return False
+    reply = bytes(reply)
+    if len(reply) != PROBE_REPLY.size:
+        return False
+    magic, echoed, echoed_tier, crc = PROBE_REPLY.unpack(reply)
+    return (magic == PROBE_REPLY_MAGIC and echoed == credential
+            and echoed_tier == tier and crc == zlib.crc32(credential))
+
+
+def _normalized_endpoint(value):
+    try:
+        host, port = value
+    except (TypeError, ValueError):
+        raise ValueError('endpoint must be (address, port)') from None
+    if not isinstance(host, str):
+        raise ValueError('endpoint address must be a string')
+    try:
+        host = str(ipaddress.IPv4Address(host))
+    except (ipaddress.AddressValueError, ValueError):
+        raise ValueError('endpoint must be a complete IPv4 address') from None
+    _checked_int(port, 1, 65535, 'UDP port')
+    return (host, port)
+
+
+@dataclass(frozen=True)
+class SendResult:
+    """Outcome of one :meth:`MtuSender.send` or :meth:`MtuSender.retry` call."""
+
+    status: str
+    message_id: int = None
+    sent: int = 0
+
+
+@dataclass
+class _Pending:
+    message_id: int
+    retry_id: int
+    payload: bytes
+    completed: int          # fragments handed off before the interruption
+
+
+class _EndpointState:
+    __slots__ = ('mtu', 'pending')
+
+    def __init__(self):
+        self.mtu = None
+        self.pending = None
+
+
+class MtuSender:
+    """Calibrate each destination's passable datagram size, then send.
+
+    ``endpoints`` holds 2 to 4 distinct complete IPv4 ``(address, port)``
+    pairs.  Every endpoint keeps its own calibrated tier and at most one
+    interrupted message.  A caller supplies both IDs and must reserve them
+    inside that endpoint's receive window; a partially sent logical message
+    may switch from ``message_id`` to ``retry_id`` after outermost fragments
+    already reached the receiver, so the two IDs must never name another
+    logical message there.
+    """
+
+    def __init__(self, endpoints):
+        try:
+            items = list(endpoints)
+        except TypeError:
+            raise ValueError('endpoints must be a sequence') from None
+        if not 2 <= len(items) <= 4:
+            raise ValueError('2..4 endpoints required')
+        peers = []
+        seen = set()
+        for value in items:
+            peer = _normalized_endpoint(value)
+            if peer in seen:
+                raise ValueError('duplicate endpoint')
+            seen.add(peer)
+            peers.append(peer)
+        self._peers = peers
+        self._state = {peer: _EndpointState() for peer in peers}
+        self._base = secrets.randbits(96)
+        self._seq = 0
+
+    def _known(self, endpoint):
+        peer = _normalized_endpoint(endpoint)
+        if peer not in self._state:
+            raise ValueError('unknown endpoint')
+        return peer
+
+    def _credential(self):
+        self._seq += 1
+        if self._seq >= 2 ** 32:
+            self._base = secrets.randbits(96)
+            self._seq = 1
+        return ((self._base << 32) | self._seq).to_bytes(PROBE_CREDENTIAL, 'big')
+
+    # -- calibration -------------------------------------------------------
+    def calibrate(self, endpoint, exchange):
+        """Find and enable the largest passable probe tier for one endpoint.
+
+        ``exchange(endpoint, probe)`` sends one probe and returns up to four
+        received ``(peer, reply_bytes)`` pairs.  Only a reply from that exact
+        endpoint for this probe's credential and total length counts.  A
+        local ``EMSGSIZE`` rules out that tier and every larger one.  One
+        missing reply per round is retried; a second miss is treated as
+        unreachable.  The search uses at most ``PROBE_CALLS`` calls and
+        ``PROBE_BUDGET`` payload bytes.  Returns the enabled tier or ``None``
+        when no tier is proven.
+        """
+        peer = self._known(endpoint)
+        if not callable(exchange):
+            raise ValueError('exchange must be callable')
+        state = self._state[peer]
+        state.mtu = None
+        calls = 0
+        budget = PROBE_BUDGET
+        low, high = -1, len(PROBE_TIERS)
+        verified = []
+
+        def probe(index):
+            nonlocal calls, budget
+            tier = PROBE_TIERS[index]
+            if calls >= PROBE_CALLS or budget < tier:
+                return None
+            budget -= tier
+            calls += 1
+            credential = self._credential()
+            frame = _probe_frame(credential, tier)
+            try:
+                replies = exchange(peer, frame)
+            except OSError as error:
+                if error.errno == errno.EMSGSIZE:
+                    return 'emsgsize'
+                raise
+            if not replies:
+                return False
+            try:
+                items = tuple(replies)
+            except TypeError:
+                return False
+            for item in items[:4]:
+                try:
+                    source, reply = item
+                    source = tuple(source)
+                except (TypeError, ValueError):
+                    continue
+                if source != peer:
+                    continue
+                if _probe_reply_ok(reply, credential, tier):
+                    return True
+            return False
+
+        while high - low > 1:
+            middle = (low + high) // 2
+            if budget < PROBE_TIERS[middle]:
+                break
+            outcome = probe(middle)
+            if outcome is None:
+                break
+            if outcome is True:
+                low = middle
+                verified.append(middle)
+                continue
+            if outcome == 'emsgsize':
+                # The local socket rejects this size deterministically, so
+                # every larger tier is unavailable too; no reply can change it.
+                high = middle
+                continue
+            # No valid reply.  A single retry separates a lost reply from an
+            # unreachable size; anything still unanswered is not evidence.
+            outcome = probe(middle)
+            if outcome is None:
+                break
+            if outcome is True:
+                low = middle
+                verified.append(middle)
+            else:
+                high = middle
+
+        enabled = PROBE_TIERS[low] if low >= 0 and low in verified else None
+        state.mtu = enabled
+        return enabled
+
+    # -- sending -----------------------------------------------------------
+    @staticmethod
+    def _layout(identity, payload, mtu):
+        try:
+            return packets(identity, payload, mtu=mtu)
+        except ValueError:
+            return None
+
+    def send(self, endpoint, message_id, retry_id, payload, sendto):
+        peer = self._known(endpoint)
+        _checked_int(message_id, 0, 2 ** 32 - 1, 'message ID')
+        _checked_int(retry_id, 0, 2 ** 32 - 1, 'retry ID')
+        if message_id == retry_id:
+            raise ValueError('message and retry IDs must differ')
+        if isinstance(payload, (bytearray, memoryview)):
+            payload = bytes(payload)
+        if not isinstance(payload, bytes):
+            raise ValueError('payload must be bytes')
+        if len(payload) > MAX_PARTS * (MAX_PACKET - HEADER.size):
+            raise ValueError('payload exceeds the fragment limit')
+        state = self._state[peer]
+        if state.pending is not None:
+            raise RuntimeError('an interrupted message is still pending')
+        if state.mtu is None:
+            return SendResult('needs calibration')
+        frames = self._layout(message_id, payload, state.mtu)
+        if frames is None:
+            return SendResult('too large')
+        sent = 0
+        while sent < len(frames):
+            try:
+                written = sendto(frames[sent], peer)
+            except OSError as error:
+                if error.errno == errno.EMSGSIZE:
+                    state.mtu = None
+                    state.pending = _Pending(message_id, retry_id, payload, sent)
+                    return SendResult('recalibrate', message_id, sent)
+                raise
+            if not _handed_off(written, frames[sent]):
+                raise RuntimeError('sendto did not hand off the whole datagram')
+            sent += 1
+        return SendResult('sent', message_id, sent)
+
+    def retry(self, endpoint, sendto):
+        peer = self._known(endpoint)
+        state = self._state[peer]
+        pending = state.pending
+        if pending is None:
+            raise RuntimeError('no interrupted message to retry')
+        if state.mtu is None:
+            return SendResult('needs calibration')
+        identity = pending.message_id if pending.completed == 0 else pending.retry_id
+        frames = self._layout(identity, pending.payload, state.mtu)
+        if frames is None:
+            state.pending = None
+            return SendResult('too large')
+        sent = 0
+        while sent < len(frames):
+            try:
+                written = sendto(frames[sent], peer)
+            except OSError as error:
+                if error.errno == errno.EMSGSIZE:
+                    state.mtu = None
+                    state.pending = None
+                    return SendResult('retry exhausted', identity, sent)
+                state.pending = None
+                raise
+            if not _handed_off(written, frames[sent]):
+                state.pending = None
+                raise RuntimeError('sendto did not hand off the whole datagram')
+            sent += 1
+        state.pending = None
+        return SendResult('sent', identity, sent)
+
+    def discard(self, endpoint):
+        """Release this endpoint's interrupted message, if any."""
+        self._state[self._known(endpoint)].pending = None
+
+
+def _handed_off(written, frame):
+    return (isinstance(written, int) and not isinstance(written, bool)
+            and written == len(frame))
