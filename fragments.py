@@ -2,9 +2,13 @@
 import errno
 import ipaddress
 import json
+import multiprocessing
 import os
 import secrets
+import select
+import socket
 import struct
+import traceback
 import zlib
 from dataclasses import dataclass, field
 
@@ -1905,3 +1909,486 @@ class MtuSender:
 def _handed_off(written, frame):
     return (isinstance(written, int) and not isinstance(written, bool)
             and written == len(frame))
+
+
+# -- same-port rolling replacement of the receiving worker ----------------
+#
+# RollingReceiver owns one fixed ``127.0.0.1`` UDP endpoint and drives a
+# real Receiver inside an independent forked worker process.  The UDP socket
+# is created by the RollingReceiver and inherited by every worker generation
+# (fork duplicates the descriptor, so all generations serve the very same
+# local port and the single socket receive queue keeps datagram order).
+#
+# A handoff window is opened with begin_handoff: the parent stops issuing
+# step commands, so the current worker stops reading while the socket keeps
+# receiving into its queue.  finish_handoff first makes the old worker apply
+# its TTL rules at the supplied ``now`` and drain the window datagrams into an
+# ordered list returned to the parent.  The migrated state is checked against
+# the new byte and slot quotas; on shortage the queue is reloaded into the
+# old worker and False is returned without starting a replacement or calling
+# approve.  Otherwise a replacement worker is started with the new quotas
+# and the migrated snapshot; it rehearses the first queued datagram against a
+# private copy of the state with reply sending suppressed.  The resulting
+# RollingStep is handed to the synchronous approve callback (its ``reply`` is
+# only the bytes that would have been sent).  Approval promotes the
+# replacement (the old process is retired); rejection or a callback
+# exception discards the rehearsal process and reloads the queue into the
+# old worker.  The rehearsed first datagram is never consumed by the formal
+# state and stays the next step to process exactly once.
+
+ROLLING_HOST = '127.0.0.1'
+ROLLING_NOW_MAX = 2 ** 31 - 1
+ROLLING_BUDGET_MAX = 65536
+ROLLING_CAPACITY_MAX = 64
+ROLLING_TTL_MAX = 86400
+
+
+@dataclass(frozen=True)
+class RollingStep:
+    """Outcome of one :meth:`RollingReceiver.step` (or a handoff rehearsal).
+
+    ``kind`` is ``'data'`` for an FRG1 data datagram (``result`` is the
+    original :class:`Result` and ``reply`` is ``None``) or ``'feedback'`` for
+    an FBQ1 control query (``result`` is ``None`` and ``reply`` is the
+    FBR1 datagram actually sent, or ``None`` when the original feedback
+    rules produce no answer).  ``worker_pid`` is the process that performed
+    the reception.
+    """
+
+    kind: str
+    peer: tuple
+    worker_pid: int
+    result: object
+    reply: bytes = None
+
+
+class _RollingClock:
+    """Integer clock shared by one worker's Receiver."""
+
+    __slots__ = ('now',)
+
+    def __init__(self, now=0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+class _OneShotListener:
+    """Listener adapter serving one already received datagram to Receiver."""
+
+    __slots__ = ('data', 'peer')
+
+    def __init__(self, data, peer):
+        self.data = data
+        self.peer = peer
+
+    def recvfrom(self, size):
+        return self.data, self.peer
+
+
+def _rolling_snapshot(receiver):
+    """Serializable, post-expiry view of a Receiver's migratable state."""
+    return {
+        'reserved': receiver.reserved,
+        'pending': {
+            key: (assembly.count, assembly.crc, assembly.expires,
+                  dict(assembly.parts), assembly.size)
+            for key, assembly in receiver._pending.items()
+        },
+        'delivered': {
+            key: (delivery.count, delivery.crc, delivery.expires)
+            for key, delivery in receiver._delivered.items()
+        },
+    }
+
+
+def _rolling_restore(receiver, snapshot):
+    """Populate a fresh Receiver from a :func:`_rolling_snapshot`."""
+    receiver.reserved = snapshot['reserved']
+    receiver._pending = {}
+    for key, (count, crc, expires, parts, size) in snapshot['pending'].items():
+        receiver._pending[key] = Assembly(
+            count, crc, expires, parts=dict(parts), size=size)
+    receiver._delivered = {}
+    for key, (count, crc, expires) in snapshot['delivered'].items():
+        receiver._delivered[key] = Delivery(count, crc, expires)
+
+
+def _rolling_drain_socket(sock, grace=0.01):
+    """Drain every datagram currently queued on the non-blocking socket.
+
+    After the socket goes quiet for one short grace interval the drain ends;
+    the grace covers loopback delivery whose softirq may run just after the
+    sender's ``sendto`` returns on a loaded host.  Order is socket delivery
+    order.
+    """
+    queue = []
+    while True:
+        while True:
+            try:
+                data, peer = sock.recvfrom(MAX_PACKET + 1)
+            except BlockingIOError:
+                break
+            queue.append((data, tuple(peer)))
+        readable, _, _ = select.select([sock], (), (), grace)
+        if not readable:
+            return queue
+
+
+def _rolling_process(receiver, sock, data, peer, clock, *, send_reply):
+    """Run the ordinary FRG1/FBQ1 rules on one real or replayed datagram.
+
+    When ``send_reply`` is false (the handoff rehearsal) an FBQ1 answer is
+    computed and returned on the item but never transmitted, and the
+    receiver state belongs to a private trial copy.
+    """
+    peer = tuple(peer)
+    clock_now = clock()
+    clock.now = clock_now
+    if len(data) >= 4 and data[:4] == REQUEST_MAGIC:
+        reply = receiver.feedback(peer, data)
+        if reply is not None and send_reply:
+            sock.sendto(reply, peer)
+        return RollingStep('feedback', peer, os.getpid(), None, reply)
+    listener = _OneShotListener(data, peer)
+    previous_listener = receiver.listener
+    receiver.listener = listener
+    try:
+        result = receiver.collect()
+    finally:
+        receiver.listener = previous_listener
+    return RollingStep('data', peer, os.getpid(), result, None)
+
+
+def _rolling_worker_main(conn, sock, budget, capacity, ttl, snapshot):
+    """Worker process entry point: command loop over one inherited socket."""
+    clock = _RollingClock(0)
+    receiver = Receiver(sock, budget=budget, capacity=capacity, ttl=ttl,
+                        clock=clock)
+    if snapshot is not None:
+        _rolling_restore(receiver, snapshot)
+    replay = []
+    conn.send({'type': 'ready', 'pid': os.getpid()})
+    while True:
+        message = conn.recv()
+        try:
+            command = message['cmd']
+            if command == 'shutdown':
+                conn.send({'ok': True})
+                break
+            if command == 'step':
+                clock.now = message['now']
+                if replay:
+                    data, peer = replay.pop(0)
+                    item = _rolling_process(receiver, sock, data, peer, clock,
+                                            send_reply=True)
+                    conn.send({'item': item})
+                    continue
+                try:
+                    data, peer = sock.recvfrom(MAX_PACKET + 1)
+                except BlockingIOError:
+                    conn.send({'empty': True})
+                    continue
+                item = _rolling_process(receiver, sock, data, peer, clock,
+                                        send_reply=True)
+                conn.send({'item': item})
+            elif command == 'prepare':
+                clock.now = message['now']
+                receiver._expire(message['now'])
+                # Replayed window packets (from an earlier abandoned attempt)
+                # precede everything still sitting in the socket queue.
+                queue = list(replay)
+                replay.clear()
+                queue.extend(_rolling_drain_socket(sock))
+                conn.send({'snapshot': _rolling_snapshot(receiver),
+                           'queue': queue})
+            elif command == 'load_queue':
+                replay = [(bytes(entry[0]), tuple(entry[1]))
+                          for entry in message['queue']]
+                conn.send({'ok': True})
+            elif command == 'trial':
+                trial_clock = _RollingClock(message['now'])
+                trial = Receiver(sock, budget=budget, capacity=capacity,
+                                  ttl=ttl, clock=trial_clock)
+                _rolling_restore(trial, snapshot)
+                item = _rolling_process(trial, sock, message['data'],
+                                         message['peer'], trial_clock,
+                                         send_reply=False)
+                conn.send({'item': item})
+            elif command == 'activate':
+                replay = [(bytes(entry[0]), tuple(entry[1]))
+                          for entry in message['queue']]
+                conn.send({'ok': True, 'pid': os.getpid()})
+            else:
+                conn.send({'error': 'unknown command %r' % (command,)})
+        except Exception:
+            conn.send({'error': traceback.format_exc()})
+
+
+class RollingReceiver:
+    """A rolling-replaced FRG1 receiver on one fixed loopback endpoint.
+
+    The worker is a real independent subprocess running the stock
+    :class:`Receiver` rules (ordinary FRG1 collection plus FBQ1/FBR1
+    feedback; no FEC, inbox or urgent peers).  Use :meth:`step` in normal
+    operation, :meth:`begin_handoff`/:meth:`finish_handoff` for a controlled
+    same-port worker replacement, and :meth:`close` to release everything.
+    """
+
+    def __init__(self, *, budget, capacity, ttl):
+        budget = _checked_int(budget, 1, ROLLING_BUDGET_MAX, 'budget')
+        capacity = _checked_int(capacity, 1, ROLLING_CAPACITY_MAX, 'capacity')
+        ttl = _checked_int(ttl, 1, ROLLING_TTL_MAX, 'ttl')
+        self._budget = budget
+        self._capacity = capacity
+        self._ttl = ttl
+        # Fork keeps the implementation portable across Linux and macOS and
+        # lets every worker generation share this one bound socket.
+        self._ctx = multiprocessing.get_context('fork')
+        self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._socket.bind((ROLLING_HOST, 0))
+            self._socket.setblocking(False)
+        except OSError:
+            self._socket.close()
+            raise
+        self._endpoint = self._socket.getsockname()
+        self._phase = 'running'       # 'running' | 'paused' | 'closed'
+        self._closed = False
+        self._proc = None
+        self._conn = None
+        self._proc, self._conn = self._spawn_worker(
+            budget, capacity, ttl, None)
+
+    # -- public attributes --------------------------------------------------
+    @property
+    def endpoint(self):
+        """The shared ``(address, port)`` UDP endpoint (always 127.0.0.1)."""
+        return self._endpoint
+
+    @property
+    def worker_pid(self):
+        """PID of the current formal worker process."""
+        if self._closed or self._proc is None:
+            raise RuntimeError('RollingReceiver is closed')
+        return self._proc.pid
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    # -- process / IPC helpers ---------------------------------------------
+    def _spawn_worker(self, budget, capacity, ttl, snapshot):
+        parent_conn, worker_conn = self._ctx.Pipe(duplex=True)
+        proc = self._ctx.Process(
+            target=_rolling_worker_main,
+            args=(worker_conn, self._socket, budget, capacity, ttl, snapshot),
+            daemon=True)
+        proc.start()
+        worker_conn.close()
+        try:
+            ready = parent_conn.recv()
+        except (EOFError, OSError):
+            parent_conn.close()
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(2)
+            raise RuntimeError('rolling worker failed to become ready') from None
+        if not isinstance(ready, dict) or ready.get('type') != 'ready':
+            parent_conn.close()
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(2)
+            raise RuntimeError('rolling worker startup failed: %r' % (ready,))
+        return proc, parent_conn
+
+    @staticmethod
+    def _call(conn, message):
+        try:
+            conn.send(message)
+            response = conn.recv()
+        except (EOFError, OSError) as exc:
+            raise RuntimeError('rolling worker communication failed') from exc
+        if isinstance(response, dict) and 'error' in response:
+            raise RuntimeError('rolling worker error:\n' + response['error'])
+        return response
+
+    @staticmethod
+    def _discard_worker(proc, conn):
+        """Terminate and reap a trial/replacement worker."""
+        try:
+            conn.send({'cmd': 'shutdown'})
+        except Exception:
+            pass
+        try:
+            proc.join(timeout=2)
+        except Exception:
+            pass
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=2)
+        if proc.is_alive():
+            try:
+                proc.kill()
+            except AttributeError:
+                pass
+            proc.join(timeout=2)
+        try:
+            conn.close()
+        except Exception:
+            pass
+        try:
+            proc.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _retire_worker(proc, conn):
+        """Gracefully stop and reap the previous formal worker."""
+        RollingReceiver._discard_worker(proc, conn)
+
+    def _load_queue(self, conn, queue):
+        self._call(conn, {'cmd': 'load_queue', 'queue': queue})
+
+    # -- normal operation ---------------------------------------------------
+    def step(self, now):
+        """Process one arrived datagram; return ``None`` when none is ready."""
+        _checked_int(now, 0, ROLLING_NOW_MAX, 'now')
+        if self._closed:
+            raise RuntimeError('RollingReceiver is closed')
+        if self._phase == 'paused':
+            raise RuntimeError('handoff window is open; call finish_handoff')
+        response = self._call(self._conn, {'cmd': 'step', 'now': now})
+        if response.get('empty'):
+            return None
+        return response['item']
+
+    # -- handoff ------------------------------------------------------------
+    def begin_handoff(self, now):
+        """Pause worker processing; the socket keeps receiving datagrams."""
+        _checked_int(now, 0, ROLLING_NOW_MAX, 'now')
+        if self._closed:
+            raise RuntimeError('RollingReceiver is closed')
+        if self._phase == 'paused':
+            raise RuntimeError('handoff already in progress')
+        self._phase = 'paused'
+
+    def finish_handoff(self, now, *, budget, capacity, approve):
+        """Try to take over with a replacement worker.
+
+        Returns ``True`` when ``approve`` accepted the rehearsal and the
+        replacement is now formal; ``False`` when quota admission failed
+        (``approve`` is not called) or the callback rejected the trial.
+        A raising callback is treated as rejection and re-raised after the
+        old worker is restored.
+        """
+        _checked_int(now, 0, ROLLING_NOW_MAX, 'now')
+        budget = _checked_int(budget, 1, ROLLING_BUDGET_MAX, 'budget')
+        capacity = _checked_int(capacity, 1, ROLLING_CAPACITY_MAX, 'capacity')
+        if self._closed:
+            raise RuntimeError('RollingReceiver is closed')
+        if self._phase != 'paused':
+            raise RuntimeError('begin_handoff was not called')
+
+        # Apply the old worker's expiry rules at ``now`` and gather every
+        # window datagram in socket delivery order.
+        prepared = self._call(self._conn, {'cmd': 'prepare', 'now': now})
+        snapshot = prepared['snapshot']
+        queue = prepared['queue']
+
+        # Migrated state must fit the NEW quotas.  The byte quota covers the
+        # retained fragment payload of in-progress assemblies; the slot quota
+        # covers pending identities plus delivered identities still inside
+        # their dedup window (expired ones were just swept).
+        if (snapshot['reserved'] > budget
+                or len(snapshot['pending']) + len(snapshot['delivered']) > capacity):
+            self._load_queue(self._conn, queue)
+            self._phase = 'running'
+            return False
+
+        new_proc, new_conn = self._spawn_worker(
+            budget, capacity, self._ttl, snapshot)
+        trial_item = None
+        if queue:
+            trial_response = self._call(new_conn, {
+                'cmd': 'trial', 'now': now,
+                'data': queue[0][0], 'peer': queue[0][1]})
+            trial_item = trial_response['item']
+
+        try:
+            approved = approve(trial_item)
+        except BaseException:
+            # Callback failure is a rejection: drop the rehearsal process,
+            # hand the intact queue back to the old formal worker and let the
+            # original exception propagate unchanged.
+            self._discard_worker(new_proc, new_conn)
+            self._load_queue(self._conn, queue)
+            self._phase = 'running'
+            raise
+
+        if approved:
+            # The replacement's formal state is still the imported snapshot;
+            # load the whole window queue so the first packet is processed
+            # exactly once by the new formal worker on the next step.
+            self._call(new_conn, {'cmd': 'activate', 'queue': queue})
+            old_proc, old_conn = self._proc, self._conn
+            self._retire_worker(old_proc, old_conn)
+            self._proc = new_proc
+            self._conn = new_conn
+            self._phase = 'running'
+            return True
+
+        self._discard_worker(new_proc, new_conn)
+        self._load_queue(self._conn, queue)
+        self._phase = 'running'
+        return False
+
+    # -- shutdown ------------------------------------------------------------
+    def close(self):
+        """Stop the formal worker and release the UDP endpoint; repeatable."""
+        if self._closed:
+            return
+        self._closed = True
+        proc, conn = self._proc, self._conn
+        self._proc = None
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.send({'cmd': 'shutdown'})
+            except Exception:
+                pass
+        if proc is not None:
+            try:
+                proc.join(timeout=3)
+            except Exception:
+                pass
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=3)
+            if proc.is_alive():
+                try:
+                    proc.kill()
+                except AttributeError:
+                    pass
+                proc.join(timeout=2)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        try:
+            self._socket.close()
+        except OSError:
+            pass
+        self._phase = 'closed'

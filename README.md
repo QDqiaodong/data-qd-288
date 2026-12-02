@@ -4,6 +4,119 @@
 
 Use one sequential receiver with a nondecreasing application clock. The configured byte limit counts retained fragment payload, and a separate slot limit includes in-progress messages and recent deliveries. Joining a complete message briefly allocates its output bytes. UDP may lose or duplicate packets, and callers manage retransmission and fresh message IDs. This compact wire protocol is intended for trusted peers. Its checksum detects accidental corruption. Demo packets contain synthetic bytes and use loopback only.
 
+## Same-port rolling worker replacement
+
+`RollingReceiver(*, budget, capacity, ttl)` runs the ordinary FRG1 receiver (data collection plus the original FBQ1/FBR1 feedback rules only; no FEC, inbox or urgent peers) inside a real independent worker subprocess. It owns one fixed IPv4 loopback endpoint `endpoint == ('127.0.0.1', <local port>)`; the port is assigned locally and stays the same across worker generations. `worker_pid` is the PID of the current formal worker, and the constructor returns only after that worker is ready. Configuration rules are the same strict integer ranges as elsewhere: `budget` 1..65536, `capacity` 1..64, `ttl` 1..86400, all non-boolean integers; `now` is a non-boolean integer in 0..2**31-1. Bad arguments raise `ValueError` before any packet is consumed or phase changes.
+
+`step(now)` asks the formal worker to perform one real non-blocking `recvfrom` and process exactly one arrived datagram in socket delivery order. With no datagram ready it returns `None`. Otherwise it returns a frozen `RollingStep` with:
+
+- `kind`: `'data'` for an FRG1 frame, `'feedback'` for an FBQ1-prefixed datagram;
+- `peer`: the full source endpoint from `recvfrom`;
+- `worker_pid`: the process that handled it;
+- `result`: the existing `Result` for data items, or `None` for feedback items;
+- `reply`: `None` for data; for feedback it is the FBR1 bytes actually sent back from the same endpoint, or `None` when the original `Receiver.feedback` rules produce no answer.
+
+Feedback replies are sent by the worker's UDP socket to the learned source endpoint, so the sender always sees replies coming from the unchanged `(127.0.0.1, port)`.
+
+A maintenance window is driven by three calls:
+
+1. `begin_handoff(now)` flips the object into the paused phase: the formal worker stops reading datagrams (a `step` in this phase raises `RuntimeError` and takes no packet), while the endpoint keeps receiving into the socket queue. The application may now send the window's data fragments and patch queries; the supported window keeps at most 16 arrived, unprocessed legal datagrams of at most `MAX_PACKET` bytes each in userspace/kernel queues. Repeated `begin_handoff`, `finish_handoff` without a preceding `begin_handoff`, and any `step`/`begin` after `close()` raise `RuntimeError`.
+2. `finish_handoff(now, *, budget, capacity, approve)` first makes the old worker run its normal TTL expiry at `now` (absolute expiry points are never shifted), then migrates the post-expiry state and checks it against the **new** quotas: the retained fragment-payload bytes (`reserved`) must fit `budget`, and the number of pending assemblies plus still-deduped delivered identities must fit `capacity`. If either check fails it returns `False`, reloads the gathered queue into the old worker, resumes it, and never starts a replacement or calls `approve`; the queued packets remain the next `step` inputs in order.
+3. When the quotas fit, a replacement worker is started with the new `budget`/`capacity` and the migrated state (pending fragments with their exact parts and absolute expiry points, delivered dedup records with their absolute expiry points, and `reserved`). It rehearses the **first actually arrived queued datagram** against a private copy of the imported state: the full original rules run (reassembly, CRC, conflict and quota logic), but no message is delivered to formal state and no UDP reply is sent. The resulting `RollingStep` — with `reply` set to the bytes that *would* have been sent for a feedback query — is passed synchronously to `approve(trial)`. With no queued packet, `approve(None)` is called. The callback only inspects the item and returns a boolean; it must not re-enter the `RollingReceiver`.
+
+`approve` returning `True` promotes the replacement: the queued packets are loaded into it, the old formal process is shut down and reaped, `worker_pid` becomes the new PID, and `finish_handoff` returns `True`. `approve` returning `False` (or raising any exception) discards and reaps the rehearsal process, reloads the intact queue into the old worker, resumes it, and returns `False` (re-raising the callback's exception unchanged). In every rejection case the rehearsal changed neither formal state nor the wire: the front packet is still the next packet for `step`, is re-evaluated with that `step`'s `now`, and is processed exactly once by the formal worker. Failed attempts can be retried immediately; the front packet stays the same. After a rejected window, call `begin_handoff` again before the next `finish_handoff` (each finished call ends the paused phase).
+
+`close()` stops and reaps the formal worker and closes the shared socket, releasing the port; it is repeatable and works while paused. The implementation uses only the Python 3.9+ standard library (`multiprocessing` fork context, real UDP sockets) and runs on Linux and macOS; no state survives a full machine restart, which is outside the requirement.
+
+### Rolling example
+
+`rolling_example.py` is a runnable loopback script (also the source of the excerpt below). Two real sender sockets A and B seed the old worker (`budget=8, capacity=3, ttl=10`): at t=0 A sends the first 3-byte fragment of ID 11 `abcdef` with MTU 19; at t=1 B completes its own peer's ID 11 with `YZ`; at t=2 A sends the one-byte first fragment of ID 12 `xy` with MTU 17. At t=4 the window receives A's ID-11 last fragment and its FBQ1 query.
+
+```python
+from fragments import RollingReceiver, packets, CONTROL_REQUEST, REQUEST_MAGIC, REQUEST_KIND
+import socket, zlib, time
+
+rr = RollingReceiver(budget=8, capacity=3, ttl=10)
+endpoint = rr.endpoint                 # ('127.0.0.1', <local port>) - stable forever
+old_pid = rr.worker_pid               # current formal worker PID
+
+a = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+b = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+a.bind(('127.0.0.1', 0)); b.bind(('127.0.0.1', 0))
+f11 = packets(11, b'abcdef', mtu=19) # two 3-byte-payload fragments
+f12 = packets(12, b'xy', mtu=17)     # two 1-byte-payload fragments
+
+# ...drive rr.step(0/1/2) for the three seed fragments above...
+
+rr.begin_handoff(4)                   # pause processing; port keeps receiving
+a.sendto(f11[1], endpoint)           # ID 11 last fragment
+query11 = CONTROL_REQUEST.pack(REQUEST_MAGIC, REQUEST_KIND, 1111,
+                               11, 2, zlib.crc32(b'abcdef'))
+a.sendto(query11, endpoint)            # ID 11 patch query
+time.sleep(0.1)
+
+# Too-small quotas reject before the trial/callback.
+assert rr.finish_handoff(4, budget=2, capacity=3, approve=lambda item: False) is False
+rr.begin_handoff(4)
+assert rr.finish_handoff(4, budget=8, capacity=2, approve=lambda item: False) is False
+
+# Fitting quotas: the callback sees the rehearsal of the front packet.
+def reject_trial(trial):
+    print(trial.kind, trial.result, trial.reply)   # data delivered b'abcdef', None
+    return False
+rr.begin_handoff(4)
+assert rr.finish_handoff(4, budget=8, capacity=3, approve=reject_trial) is False
+assert rr.worker_pid == old_pid                     # old worker still formal
+
+# Rejection preserved the queue: the old worker processes it once.
+assert rr.step(4).result.message == b'abcdef'       # delivered exactly once
+feedback = rr.step(4)                               # real FBQ1 answer sent to A
+reply, source = a.recvfrom(2048)
+assert reply == feedback.reply and source == endpoint
+
+# Second window approves after the trial feedback shows held index 0, TTL 7.
+rr.begin_handoff(5)
+query12 = CONTROL_REQUEST.pack(REQUEST_MAGIC, REQUEST_KIND, 2222,
+                               12, 2, zlib.crc32(b'xy'))
+a.sendto(query12, endpoint)
+
+def approve_id12(trial):
+    # trial.kind == 'feedback'; trial.reply is the unsent FBR1:
+    # flags=0, remaining TTL = 12 - 5 = 7, bitmap holds part index 0.
+    return True
+assert rr.finish_handoff(5, budget=2, capacity=3, approve=approve_id12) is True
+new_pid = rr.worker_pid
+assert new_pid != old_pid
+# old_pid process has exited; endpoint is unchanged and no early reply went out.
+
+item = rr.step(6)                    # new worker answers the queued ID-12 query
+# item.reply reports remaining TTL 6 and held=(0,); A receives it from endpoint.
+rr.close()                           # reaps the new worker and releases the port
+```
+
+The script prints, among other lines:
+
+```text
+finish budget=2/capacity=3 -> False (callback calls so far: 0)
+finish budget=8/capacity=2 -> False (callback calls so far: 0)
+  trial callback: kind=data worker_pid=510 result=Result(status='delivered', message=b'abcdef') reply=None
+finish fitting quotas, callback rejects -> False formal worker pid still 509
+post-reject step 1 -> data Result(status='delivered', message=b'abcdef')
+post-reject step 2 -> feedback magic=FBR1 flags=delivered id=11 count=2 ttl=10 held=() nonce=4369
+A received real reply from ('127.0.0.1', 47841), bytes match step reply: True
+  trial callback: kind=feedback worker_pid=511 magic=FBR1 flags=pending id=12 count=2 ttl=7 held=(0,) nonce=8738
+finish budget=2/capacity=3, callback approves -> True new_worker_pid=511 (old 509 exited: True)
+trial sent no UDP reply before approval: OK
+t=6 step -> worker_pid=511 magic=FBR1 flags=pending id=12 count=2 ttl=6 held=(0,) nonce=8738
+A received t=6 reply from ('127.0.0.1', 47841) (endpoint unchanged: True)
+t=11 new ID 21 (2 bytes) -> Result(status='no byte capacity', message=b'')
+t=12 ID12 last fragment after old prefix expired -> Result(status='pending', message=b'')
+t=12 ID12 first fragment -> Result(status='delivered', message=b'xy')
+t=12 ID12 first repeat -> Result(status='already delivered', message=b'')
+```
+
+The acceptance test `test_rolling.py` drives this exact timeline with two real sender sockets and additionally covers validation errors, phase errors, `close()` while paused, callback exceptions, empty queues, repeated failed attempts, same-source ordering and process reaping.
+
 ## Urgent peers and repair queries
 
 Pass `urgent_peers=()` to `Receiver` with up to 64 complete IPv4 `(host, port)` tuples. A fragment from those exact endpoints may reclaim ordinary in-progress messages when the byte budget or the slot budget is full. Ordinary messages are reclaimed whole, oldest first, and only as many as the current fragment needs. Reclaimed messages stay absent until their sender retransmits them under the same ID.
@@ -410,7 +523,9 @@ The caller must reserve both IDs in that endpoint's receive window. After one or
 python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -B -m unittest -v
+.venv/bin/python -B -m unittest test_rolling -v
 .venv/bin/python -B demo.py
+.venv/bin/python -B rolling_example.py
 .venv/bin/python -B inbox_example.py
 .venv/bin/python -B fec_example.py
 ```
