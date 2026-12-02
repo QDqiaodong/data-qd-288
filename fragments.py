@@ -13,6 +13,135 @@ MAGIC = b'FRG1'
 MAX_PARTS = 256
 MAX_PACKET = 1200
 
+# -- burst-loss forward error correction ----------------------------------
+#
+# A burst sender keeps the original FRG1 datagrams and adds a small number of
+# parity datagrams.  The code is a systematic Reed-Solomon code over GF(256)
+# using Cauchy coefficients: parity row j is
+#
+#     P_j = XOR_i  inv(x_i XOR y_j) * D_i
+#
+# with x_i = i and y_j = k + j (disjoint field elements while k + burst <=
+# 136).  Every square submatrix of a Cauchy matrix is itself Cauchy and hence
+# invertible, so any ``burst`` rows lost among the ``k + burst`` datagrams
+# remain recoverable.  Coding units are the complete original FRG1 datagrams
+# (header included), zero-padded to the longest one.
+#
+# An FEC datagram starts with a fixed 32-byte header; its magic distinguishes
+# it from FRG1 data frames and from every control frame.  The trailing frame
+# CRC covers the whole datagram with the CRC field omitted.
+FEC_MAGIC = b'FFC1'
+FEC_HEADER_SIZE = 32
+FEC_HEADER = struct.Struct('!4sIHBBIIHI6x')
+FEC_CRC_OFFSET = 22          # offset of the trailing frame CRC field
+FEC_MAX_COUNT = 128
+FEC_MAX_BURST = 8
+FEC_MAX_MESSAGES = 16
+FEC_BUDGET_MAX = FEC_MAX_MESSAGES * FEC_MAX_BURST * MAX_PACKET
+FEC_MIN_MTU = 64
+
+
+def _gf_tables():
+    exp_table = [0] * 512
+    log_table = [0] * 256
+    value = 1
+    for index in range(255):
+        exp_table[index] = value
+        log_table[value] = index
+        value <<= 1
+        if value & 0x100:
+            value ^= 0x11d
+    for index in range(255, 512):
+        exp_table[index] = exp_table[index - 255]
+    inv_table = [0] * 256
+    for value in range(1, 256):
+        inv_table[value] = exp_table[255 - log_table[value]]
+    return exp_table, log_table, inv_table
+
+
+GF_EXP, GF_LOG, GF_INV = _gf_tables()
+
+
+def _gf_mul(left, right):
+    if left == 0 or right == 0:
+        return 0
+    return GF_EXP[GF_LOG[left] + GF_LOG[right]]
+
+
+def _gf_invert_matrix(matrix):
+    """Invert a square GF(256) matrix via Gauss-Jordan elimination."""
+    size = len(matrix)
+    work = []
+    for row_index in range(size):
+        identity = [1 if col == row_index else 0 for col in range(size)]
+        work.append(list(matrix[row_index]) + identity)
+    for col in range(size):
+        pivot = next((row for row in range(col, size) if work[row][col]), None)
+        if pivot is None:
+            raise ValueError('singular matrix')
+        work[col], work[pivot] = work[pivot], work[col]
+        factor = GF_INV[work[col][col]]
+        work[col] = [_gf_mul(value, factor) for value in work[col]]
+        for row in range(size):
+            if row == col or work[row][col] == 0:
+                continue
+            factor = work[row][col]
+            work[row] = [work[row][index]
+                         ^ _gf_mul(factor, work[col][index])
+                         for index in range(2 * size)]
+    return [row[size:] for row in work]
+
+
+class _FecIntegrityError(Exception):
+    pass
+
+
+def burst_packets(message_id, payload, *, mtu=MAX_PACKET, burst):
+    """Return original FRG1 datagrams plus ``burst`` FEC parity datagrams.
+
+    The originals are exactly ``packets(message_id, payload, mtu=mtu-32)``
+    and appear first, each once; the parity datagrams follow.  Every returned
+    datagram is at most ``mtu`` bytes long.
+    """
+    if (isinstance(message_id, bool) or not isinstance(message_id, int)
+            or not 0 <= message_id < 2 ** 32):
+        raise ValueError('unsupported message ID')
+    if isinstance(payload, (bytearray, memoryview)):
+        payload = bytes(payload)
+    if not isinstance(payload, bytes):
+        raise ValueError('payload must be bytes')
+    if (isinstance(mtu, bool) or not isinstance(mtu, int)
+            or not FEC_MIN_MTU <= mtu <= MAX_PACKET):
+        raise ValueError('unsupported MTU')
+    if (isinstance(burst, bool) or not isinstance(burst, int)
+            or not 1 <= burst <= FEC_MAX_BURST):
+        raise ValueError('burst must be a non-boolean integer in 1..8')
+    originals = packets(message_id, payload, mtu=mtu - FEC_HEADER_SIZE)
+    count = len(originals)
+    if not burst < count <= FEC_MAX_COUNT:
+        raise ValueError('burst must be smaller than the fragment count (<=128)')
+    symbol_length = max(len(frame) for frame in originals)
+    last_length = len(originals[-1])
+    crc = HEADER.unpack_from(originals[0])[4]
+    padded = tuple(frame + b'\x00' * (symbol_length - len(frame))
+                   for frame in originals)
+    frames = list(originals)
+    for parity_index in range(burst):
+        y = count + parity_index
+        symbol = bytearray(symbol_length)
+        for data_index, frame in enumerate(padded):
+            coefficient = GF_INV[data_index ^ y]
+            for position in range(symbol_length):
+                symbol[position] ^= _gf_mul(coefficient, frame[position])
+        head = FEC_HEADER.pack(FEC_MAGIC, message_id, count, burst,
+                               parity_index, crc, symbol_length, last_length, 0)
+        checksum = zlib.crc32(head + bytes(symbol))
+        head = FEC_HEADER.pack(FEC_MAGIC, message_id, count, burst,
+                               parity_index, crc, symbol_length, last_length,
+                               checksum)
+        frames.append(head + bytes(symbol))
+    return tuple(frames)
+
 # At most this many complete datagrams for one sender may be held at once.
 MAX_QUEUED = 24
 PATH_ALPHABET = frozenset('abcdefghijklmnopqrstuvwxyz'
@@ -57,6 +186,20 @@ class Assembly:
     expires: int
     parts: dict = field(default_factory=dict)
     size: int = 0
+
+
+@dataclass
+class FecState:
+    """Retained parity datagrams for one ``(peer, message_id)`` message."""
+
+    count: int
+    crc: int
+    burst: int
+    symbol_length: int
+    last_length: int
+    expires: int
+    frame_length: int
+    parities: dict = field(default_factory=dict)   # parity index -> full frame
 
 
 @dataclass(frozen=True)
@@ -462,9 +605,13 @@ class Inbox:
 
 class Receiver:
     def __init__(self, listener, *, budget, capacity, ttl, clock, urgent_peers=(),
-                 inbox=None):
+                 inbox=None, fec_budget=0):
         if min(budget, capacity, ttl) <= 0:
             raise ValueError('positive receiver limits required')
+        if (isinstance(fec_budget, bool) or not isinstance(fec_budget, int)
+                or not 0 <= fec_budget <= FEC_BUDGET_MAX):
+            raise ValueError('fec_budget must be a non-boolean integer in 0..%d'
+                             % FEC_BUDGET_MAX)
         peers = tuple(tuple(peer) for peer in urgent_peers)
         if len(peers) > 64:
             raise ValueError('at most 64 urgent peers')
@@ -475,13 +622,23 @@ class Receiver:
         self.clock = clock
         self.urgent_peers = peers
         self.inbox = inbox
+        self.fec_budget = fec_budget
         self._pending = {}
         self._delivered = {}
+        self._fec = {}
         self.reserved = 0
         if inbox is not None:
             # Restore the TTL dedup window from durable inbox records on the
             # same integer clock.  Unfinished fragments are never restored.
             self._restore_inbox(self.clock())
+
+    @property
+    def fec_reserved(self):
+        """Bytes of complete, currently retained FEC parity datagrams."""
+        if self.fec_budget == 0:
+            return 0
+        return sum(len(frame) for state in self._fec.values()
+                   for frame in state.parities.values())
 
     def _restore_inbox(self, now):
         self.inbox.sweep(now, self.ttl)
@@ -492,11 +649,15 @@ class Receiver:
 
     def _drop(self, key):
         self.reserved -= self._pending.pop(key).size
+        self._fec.pop(key, None)
 
     def _expire(self, now):
         for key, entry in tuple(self._pending.items()):
             if entry.expires <= now:
                 self._drop(key)
+        for key, state in tuple(self._fec.items()):
+            if state.expires <= now:
+                del self._fec[key]
         for key, end in tuple(self._delivered.items()):
             if end.expires <= now:
                 del self._delivered[key]
@@ -528,6 +689,12 @@ class Receiver:
         data, peer = self.listener.recvfrom(MAX_PACKET + 1)
         now = self.clock()
         self._expire(now)
+        if len(data) >= 4 and bytes(data[:4]) == FEC_MAGIC:
+            # FEC frames carry their own 32-byte header; with FEC disabled
+            # they are an unsupported frame type and never alter state.
+            if self.fec_budget == 0:
+                return Result('invalid fec frame')
+            return self._collect_fec(now, tuple(peer), data)
         if not HEADER.size <= len(data) <= MAX_PACKET:
             return Result('invalid frame size')
         magic, identity, part, count, crc = HEADER.unpack_from(data)
@@ -536,17 +703,292 @@ class Receiver:
         key = (tuple(peer), identity)
         if key in self._delivered:
             return Result('already delivered')
+        if self.inbox is not None and self.inbox.lookup(tuple(peer), identity) is not None:
+            return Result('already delivered')
         chunk = data[HEADER.size:]
         entry = self._pending.get(key)
-        if entry is not None:
-            if (count, crc) != (entry.count, entry.crc) or (part in entry.parts and entry.parts[part] != chunk):
+        fec_state = self._fec.get(key)
+        if fec_state is not None and (fec_state.count != count
+                                      or fec_state.crc != crc):
+            return Result('conflict')
+        if entry is not None and (count, crc) != (entry.count, entry.crc):
+            return Result('conflict')
+        if entry is not None and part in entry.parts:
+            if entry.parts[part] != chunk:
                 return Result('conflict')
-            if part in entry.parts:
-                return Result('duplicate fragment')
+            # A repeat may still complete a recovery once enough parity is held.
+            if fec_state is not None:
+                recovery = self._recover_fec(key, entry, fec_state)
+                if recovery is not None:
+                    return self._data_fec_commit(
+                        now, key, entry, fec_state, recovery)
+            return Result('duplicate fragment')
+        if fec_state is not None:
+            expected = self._fec_expected_lengths(fec_state)
+            if expected is not None and len(data) != expected[part]:
+                return Result('conflict')
+            recovery = self._recover_fec(
+                key, entry, fec_state,
+                tentative_part=part, tentative_chunk=chunk)
+            if recovery is not None:
+                # The triggering original stays tentative: on quota or inbox
+                # failure it is not retained, no eviction happens and no TTL
+                # is refreshed, so resending this same frame retries cleanly.
+                return self._data_fec_commit(
+                    now, key, entry, fec_state, recovery,
+                    tentative_part=part, tentative_chunk=chunk)
         if self.inbox is None:
             return self._collect_legacy(now, key, peer, count, crc, part, chunk, entry)
         return self._collect_with_inbox(now, key, peer, identity, count, crc,
                                          part, chunk, entry)
+
+    # -- FEC reception -----------------------------------------------------
+    def _parse_fec(self, data):
+        if len(data) < FEC_HEADER_SIZE:
+            raise _FecIntegrityError
+        try:
+            (magic, identity, count, burst, parity_index, crc, symbol_length,
+             last_length, checksum) = FEC_HEADER.unpack_from(data)
+        except struct.error:
+            raise _FecIntegrityError from None
+        if magic != FEC_MAGIC:
+            raise _FecIntegrityError
+        if not 1 <= count <= FEC_MAX_COUNT or not 1 <= burst <= FEC_MAX_BURST:
+            raise _FecIntegrityError
+        if not burst < count or parity_index >= burst:
+            raise _FecIntegrityError
+        if not HEADER.size <= last_length <= symbol_length <= MAX_PACKET:
+            raise _FecIntegrityError
+        if len(data) != FEC_HEADER_SIZE + symbol_length:
+            raise _FecIntegrityError
+        head = (data[:FEC_CRC_OFFSET] + b'\x00\x00\x00\x00'
+                + data[FEC_CRC_OFFSET + 4:FEC_HEADER_SIZE])
+        if zlib.crc32(head + data[FEC_HEADER_SIZE:]) != checksum:
+            raise _FecIntegrityError
+        return (identity, count, burst, parity_index, crc,
+                symbol_length, last_length)
+
+    @staticmethod
+    def _fec_expected_lengths(state):
+        """Full original-datagram length for every fragment index."""
+        if not HEADER.size <= state.last_length <= state.symbol_length:
+            return None
+        return tuple(state.symbol_length if index < state.count - 1
+                     else state.last_length for index in range(state.count))
+
+    def _collect_fec(self, now, peer, data):
+        try:
+            (identity, count, burst, parity_index, crc, symbol_length,
+             last_length) = self._parse_fec(data)
+        except _FecIntegrityError:
+            return Result('invalid fec frame')
+        key = (peer, identity)
+        if key in self._delivered:
+            return Result('already delivered')
+        if self.inbox is not None and self.inbox.lookup(peer, identity) is not None:
+            return Result('already delivered')
+        entry = self._pending.get(key)
+        if entry is not None and (entry.count != count or entry.crc != crc):
+            return Result('conflict')
+        state = self._fec.get(key)
+        frame_length = len(data)
+        if state is not None:
+            if (state.count, state.crc, state.burst, state.symbol_length,
+                    state.last_length, state.frame_length) != (
+                    count, crc, burst, symbol_length, last_length, frame_length):
+                return Result('conflict')
+            if parity_index in state.parities:
+                # A repeated parity reserves nothing again and never refreshes.
+                recovery = self._recover_fec(key, entry, state)
+                if recovery is None:
+                    return Result('fec pending')
+                result = self._fec_commit(now, key, entry, state, recovery,
+                                          tentative_part=None,
+                                          tentative_chunk=None)
+                if result.status == 'fec checksum mismatch':
+                    self._fec.pop(key, None)
+                return result
+        else:
+            if len(self._fec) >= FEC_MAX_MESSAGES:
+                return Result('fec full')
+        held = len(state.parities) if state is not None else 0
+        if held >= burst:
+            return Result('conflict')
+        if self.fec_reserved + frame_length > self.fec_budget:
+            return Result('fec full')
+        if state is None:
+            candidate = FecState(
+                count, crc, burst, symbol_length, last_length,
+                now + self.ttl, frame_length)
+        else:
+            candidate = FecState(
+                state.count, state.crc, state.burst, state.symbol_length,
+                state.last_length, state.expires, state.frame_length,
+                dict(state.parities))
+        candidate.parities[parity_index] = data
+        recovery = self._recover_fec(key, entry, candidate)
+        if recovery is None:
+            # Insufficient to recover: retain the candidate (and its new
+            # parity) under the already-checked FEC quota.
+            self._fec[key] = candidate
+            return Result('fec pending')
+        # Recovery is feasible.  The candidate parity is installed up front so
+        # a receiver-quota or inbox failure still leaves every confirmed
+        # parity in place; a checksum failure releases the whole entry.
+        self._fec[key] = candidate
+        result = self._fec_commit(now, key, entry, candidate, recovery,
+                                  tentative_part=None, tentative_chunk=None)
+        if result.status == 'fec checksum mismatch':
+            self._fec.pop(key, None)
+        return result
+
+    def _fec_commit(self, now, key, entry, state, recovery, *,
+                    tentative_part, tentative_chunk):
+        """Run the quota/inbox commit; success clears the FEC state via _drop."""
+        return self._commit_fec(now, key, entry, state, recovery,
+                                tentative_part=tentative_part,
+                                tentative_chunk=tentative_chunk)
+
+    def _data_fec_commit(self, now, key, entry, state, recovery, *,
+                         tentative_part=None, tentative_chunk=None):
+        """FEC commit reached through an original FRG1 datagram."""
+        result = self._fec_commit(now, key, entry, state, recovery,
+                                  tentative_part=tentative_part,
+                                  tentative_chunk=tentative_chunk)
+        if result.status == 'fec checksum mismatch':
+            self._fec.pop(key, None)
+        return result
+
+    def _recover_fec(self, key, entry, state, *, tentative_part=None,
+                     tentative_chunk=None):
+        """Pure recovery attempt: validated frames, or None / checksum error."""
+        held = dict(entry.parts) if entry is not None else {}
+        if tentative_part is not None:
+            held.setdefault(tentative_part, tentative_chunk)
+        present = set(entry.parts) if entry is not None else set()
+        missing = [index for index in range(state.count) if index not in present]
+        unknown = [index for index in missing if index != tentative_part]
+        if len(state.parities) < len(unknown):
+            return None
+        parity_indices = sorted(state.parities)[:len(unknown)]
+        try:
+            frames = self._fec_recover(state, key[1], held, unknown,
+                                       parity_indices)
+        except _FecIntegrityError:
+            return 'checksum'
+        payload = b''.join(frame[HEADER.size:] for frame in frames)
+        if zlib.crc32(payload) != state.crc:
+            return 'checksum'
+        if entry is not None:
+            for index, chunk in entry.parts.items():
+                if frames[index][HEADER.size:] != chunk:
+                    return 'checksum'
+        return {'frames': frames, 'payload': payload, 'missing': missing}
+
+    def _commit_fec(self, now, key, entry, state, recovery, *,
+                    tentative_part, tentative_chunk):
+        """Validate quotas, commit the inbox and finalize recovery."""
+        if recovery == 'checksum':
+            return Result('fec checksum mismatch')
+        missing = recovery['missing']
+        lengths = self._fec_expected_lengths(state)
+        # Receiver quotas count every still-missing original payload byte,
+        # including the triggering fragment; recovered-only bytes never enter
+        # reserved ahead of a successful commit.
+        missing_bytes = sum(lengths[index] - HEADER.size for index in missing)
+        need_slots = 1 if entry is None and (
+            len(self._pending) + len(self._delivered) >= self.capacity) else 0
+        need_bytes = max(0, self.reserved + missing_bytes - self.budget)
+        urgent = key[0] in self.urgent_peers
+        if need_slots or need_bytes:
+            if not urgent:
+                return Result('no message slots' if need_slots
+                              else 'no byte capacity')
+            victims, failure = self._plan_eviction(
+                need_bytes, need_slots, keep=(key,))
+            if victims is None:
+                return Result('no message slots' if failure in ('slots', 'both')
+                              else 'no byte capacity')
+        else:
+            victims = []
+        payload = recovery['payload']
+        # The durable inbox commit happens before any receiver state change,
+        # exactly as on the ordinary completion path.
+        if self.inbox is not None:
+            try:
+                self.inbox.commit(key[0], key[1], state.count, state.crc,
+                                  payload, now)
+            except InboxFull:
+                return Result('inbox full')
+            except OSError:
+                return Result('inbox io error')
+        self._evict(victims)
+        if entry is None:
+            entry = self._pending[key] = Assembly(
+                state.count, state.crc, now + self.ttl)
+        frames = recovery['frames']
+        for index in missing:
+            chunk = (tentative_chunk if index == tentative_part
+                     else frames[index][HEADER.size:])
+            entry.parts[index] = chunk
+            entry.size += len(chunk)
+            self.reserved += len(chunk)
+        if len(entry.parts) != state.count:
+            raise AssertionError('FEC recovery produced an incomplete assembly')
+        self._drop(key)
+        self._delivered[key] = Delivery(state.count, state.crc, now + self.ttl)
+        return Result('delivered', payload)
+
+    def _fec_recover(self, state, identity, available, missing, parity_indices):
+        """Rebuild the complete original datagrams from data and parity."""
+        lengths = self._fec_expected_lengths(state)
+        if lengths is None:
+            raise _FecIntegrityError
+        known = {}
+        for index, chunk in available.items():
+            frame = HEADER.pack(MAGIC, identity, index, state.count, state.crc) + chunk
+            if len(frame) != lengths[index]:
+                raise _FecIntegrityError
+            known[index] = frame + b'\x00' * (state.symbol_length - len(frame))
+        unknown = list(missing)
+        matrix = [[GF_INV[index ^ (state.count + parity)] for index in unknown]
+                  for parity in parity_indices]
+        inverse = _gf_invert_matrix(matrix)
+        width = len(unknown)
+        rebuilt = {index: bytearray(state.symbol_length) for index in unknown}
+        for position in range(state.symbol_length):
+            rhs = []
+            for parity in parity_indices:
+                value = state.parities[parity][FEC_HEADER_SIZE + position]
+                y = state.count + parity
+                for index, frame in known.items():
+                    value ^= _gf_mul(GF_INV[index ^ y], frame[position])
+                rhs.append(value)
+            for row in range(width):
+                acc = 0
+                for col in range(width):
+                    acc ^= _gf_mul(inverse[row][col], rhs[col])
+                rebuilt[unknown[row]][position] = acc
+        frames = []
+        for index in range(state.count):
+            if index in known:
+                full = bytes(known[index])
+            else:
+                full = bytes(rebuilt[index])
+            expected = lengths[index]
+            if any(full[expected:]):
+                raise _FecIntegrityError
+            frame = full[:expected]
+            try:
+                magic, fid, part, fcount, fcrc = HEADER.unpack_from(frame)
+            except struct.error:
+                raise _FecIntegrityError from None
+            if (magic != MAGIC or fid != identity or part != index
+                    or fcount != state.count or fcrc != state.crc
+                    or len(frame) != expected):
+                raise _FecIntegrityError
+            frames.append(frame)
+        return tuple(frames)
 
     def _quota_plan(self, key, entry, chunk):
         need_slots = 1 if entry is None and len(self._pending) + len(self._delivered) >= self.capacity else 0

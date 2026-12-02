@@ -210,6 +210,64 @@ if __name__ == '__main__':
 
 For the 12-byte acceptance layout (three 4-byte messages filling the file with `capacity=3`), archive acknowledging IDs 1–3 leaves all three records un-double-confirmed because `forward` has not acked them: the inbox is full on both slots and bytes, so the two-fragment ID 4 gets its first fragment retained and its last fragment answered with `Result('inbox full')`, while `feedback` still reports only the last fragment missing. Acks from `archive` alone never remove records from `forward`'s `peek`. Copying the closed directory and letting `forward` acknowledge two of the three old records frees exactly that record's slot and 4 bytes; the new 8-byte message is then stored (as two extents when the freed holes are non-adjacent) and both consumers read the expected bytes. `test_inbox.py` drives this whole scenario, including the injected partial-write recovery and the controllable-clock restart/ID-reuse checks.
 
+## Burst-loss forward error correction
+
+For a one-way UDP link where the sender cannot receive repair queries, `burst_packets(message_id, payload, *, mtu=MAX_PACKET, burst)` adds a small number of parity datagrams so the receiver can rebuild a message after a short, contiguous loss run without any return traffic.
+
+`burst` is a non-boolean integer from 1 to 8 and must be strictly smaller than the fragment count `k` (so `k` is at least 2 and at most 128). The returned tuple contains, in send order, the `k` original FRG1 datagrams first — exactly `packets(message_id, payload, mtu=mtu-32)`, each appearing once — followed by `burst` parity datagrams. Every datagram, originals included, is at most `mtu` bytes; `mtu` is a non-boolean integer from 64 to `MAX_PACKET`. Invalid integer arguments, including booleans, raise `ValueError`.
+
+The code is a systematic Reed–Solomon code over GF(256) with Cauchy coefficients. Each parity datagram is one GF(256) linear combination of all `k` original datagrams (their complete bytes, header included), zero-padded to the longest original datagram. Because every square submatrix of a Cauchy matrix is invertible, any `burst` rows lost among the `k + burst` datagrams remain recoverable — so the supported loss model is **one contiguous run of at most `burst` lost datagrams per message**, at any position, including a run that spans the original/parity boundary or contains the short final original. Surviving datagrams may arrive out of order and may be repeated. Multiple separate loss runs in one message are not covered; each message is independent.
+
+### FEC wire format
+
+Parity datagrams start with the magic `FFC1`, which distinguishes them from FRG1 data frames (`FRG1`) and from every control frame; the existing FRG1 and control formats are unchanged. The fixed 32-byte header is:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | magic `FFC1` |
+| 4 | 4 | message ID |
+| 8 | 2 | original fragment count `k` |
+| 10 | 1 | burst |
+| 11 | 1 | parity index (0..burst-1) |
+| 12 | 4 | original message CRC |
+| 16 | 4 | coding symbol length (longest original datagram) |
+| 20 | 2 | last original datagram length (the short fragment) |
+| 22 | 4 | frame CRC over the whole datagram with this field zeroed |
+| 26 | 6 | reserved (zero) |
+
+The symbol bytes (one coding symbol per parity datagram) follow the header and are exactly the symbol length. The header binds the parity to the full source endpoint, message ID, fragment count, CRC and fragment-length layout, so two sources may reuse the same ID and a parity frame for a different layout is rejected as a conflict.
+
+### Receiver configuration and quotas
+
+`Receiver(..., fec_budget=0)` keeps the original behavior: FEC frames are not recognized and no FEC state is kept, while `fec_reserved` reads `0`. A positive, non-boolean `fec_budget` (at most `16 * 8 * MAX_PACKET` bytes) enables FEC; booleans and out-of-range values raise `ValueError`. FEC parity uses a quota entirely separate from the ordinary fragment `budget`, `reserved` and slot `capacity`. At most 16 messages retain parity at once and at most 8 parity datagrams per message; a repeated copy of an already-held parity datagram is counted once, reserves nothing extra and never refreshes the TTL. TTL for a message's parity runs from the first retained parity datagram only. When a message's originals expire, are reclaimed, or complete delivery, its parity state is removed too; reopening a receiver restores neither fragments nor parity.
+
+- A well-formed parity datagram that cannot yet complete the message returns `Result('fec pending')`.
+- A frame that fails the magic, dimension, length or frame-CRC checks returns `Result('invalid fec frame')` and changes no state (so a corrupted parity never consumes budget).
+- Exceeding the byte budget or the 16-message limit returns `Result('fec full')` and keeps all existing state.
+- A parity frame whose identity or layout conflicts with retained data or parity returns `Result('conflict')`.
+
+When the originals held plus the parity held are sufficient, the receiver reconstructs every missing original datagram, verifies the full-length layout, the message CRC and that every genuinely received original fragment matches the candidate, and only then runs the normal delivery path. A failed verification returns `Result('fec checksum mismatch')` and releases that message's parity; its received originals and every other message are untouched. Recovered-but-not-committed fragment bytes never enter `reserved`: the receiver byte and slot quotas are charged for all still-missing original payload bytes together at recovery time, and the ordinary receiver quota is checked before the inbox. An inbox `Result('inbox full')` or `Result('inbox io error')`, like a receiver `no byte capacity`/`no message slots` result, leaves the previously confirmed originals and parity in place, accepts neither the triggering frame nor any priority reclamation, and refreshes no TTL; resending that same frame retries the whole recovery. `feedback` only ever reports the fragments actually received as originals — recovered fragments are never written back piece by piece. After delivery, matching parity repeats return `Result('already delivered')` and use no quota, and both inbox consumers see the same payload and receipt number.
+
+### Local example
+
+`fec_example.py` runs entirely over IPv4 loopback with no files. It builds a 7-fragment message (six full fragments plus one short final fragment) with `burst=2`, drops two adjacent originals, feeds the rest in reverse order with the first inbound frame repeated, and shows the exact-once delivery plus an FEC-disabled receiver accepting the originals alone.
+
+```python
+import socket
+from fragments import FEC_BUDGET_MAX, Receiver, Result, burst_packets, packets
+
+sequence = burst_packets(7, payload, mtu=120, burst=2)
+originals = packets(7, payload, mtu=120 - 32)      # the first len(originals) frames
+
+receiver = Receiver(sink, budget=8192, capacity=16, ttl=1000,
+                    clock=lambda: 0, fec_budget=FEC_BUDGET_MAX)
+for frame in remaining_after_loss:                # out of order, with repeats
+    source.sendto(frame, target)
+    result = receiver.collect()                   # 'fec pending' ... 'delivered'
+```
+
+Observing and continuing after capacity or persistence failures: a `fec full` answer means the separate parity quota is exhausted — wait for an older message's parity to expire or complete, then resend the rejected frame. A `no byte capacity`/`no message slots` answer means the *receiver's* ordinary quota cannot hold the recovered bytes; free or expire other assemblies (or use an urgent peer), then resend the same triggering frame. With an `Inbox`, `inbox full` means no record slot or payload byte is free and `inbox io error` means the payload file write raised `OSError`; in both cases nothing was committed, the held prefix and parity survive, and resending the triggering frame retries the commit without any retransmission of the other fragments.
+
 ## Tick-paced sending
 
 `PacedSender(routes, *, start_tick, horizon, budget)` schedules whole messages over the absolute ticks `[start_tick, start_tick + horizon)`. `routes` maps each of 2 to 4 names (1 to 12 ASCII letters, digits or underscores) to `(endpoint, open_ticks)`: distinct complete IPv4 `(address, port)` pairs and the absolute ticks at which that route may send. At most one datagram is handed off per tick, and `horizon` is 1 to 96 ticks.
@@ -354,6 +412,7 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
 .venv/bin/python -B inbox_example.py
+.venv/bin/python -B fec_example.py
 ```
 
 The inbox example prints, among other lines:
